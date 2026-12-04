@@ -548,12 +548,6 @@ async fn anthropic_messages(
         0
     };
 
-    // Check if the Anthropic request explicitly disabled thinking.
-    let thinking_explicitly_disabled = orig_request
-        .thinking
-        .as_ref()
-        .is_some_and(|t| t.thinking_type == "disabled");
-
     // Convert Anthropic request -> UnifiedRequest -> Chat Completion request
     let unified_request: UnifiedRequest = orig_request.try_into().map_err(|e: anyhow::Error| {
         tracing::error!(
@@ -570,6 +564,14 @@ async fn anthropic_messages(
     // etc.) that the stream converter needs for faithful response reconstruction.
     let anthropic_ctx = unified_request.anthropic_context().cloned();
     let mut chat_request = unified_request.into_inner();
+    // Conversion has resolved native thinking and effort into one template
+    // decision. Parser defaults must not turn an explicit off decision back on.
+    let thinking_explicitly_disabled = chat_request
+        .chat_template_args
+        .as_ref()
+        .and_then(|args| args.get("enable_thinking"))
+        .and_then(serde_json::Value::as_bool)
+        == Some(false);
     apply_anthropic_nvext_policy(&mut chat_request, &headers, state.nvext_enabled());
     if let Err(error) = chat_request.validate() {
         let error = invalid_argument(error.to_string());

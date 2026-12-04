@@ -46,6 +46,23 @@ and Messages `stop_sequences`. Native template arguments, tool choices,
 structured outputs and sampling continue through their existing implementations;
 unsupported engine controls remain explicit errors.
 
+Messages generation controls are translated into the shared Chat request before
+dispatch. `thinking.type` resolves the canonical template flags (including an
+explicit false for disabled and a mode for adaptive). Enabled thinking requires
+`1024 <= budget_tokens < max_tokens`; the budget reaches
+`StopConditions.max_thinking_tokens`. `output_config.effort` reaches the shared
+reasoning effort and template arguments; `output_config.format` with
+`type=json_schema` and an object `schema` reaches `response_format` and the
+guided JSON sampling constraint. Invalid controls return a validation error
+before generation. A top_k value that cannot fit the backend's signed integer
+is rejected rather than wrapping to a disabled sentinel.
+
+These are generic backend semantics, not a vendor's hosted defaults. A gateway
+profile remains responsible for documented vendor differences such as ignoring
+thinking budgets or normalizing effort aliases. The vLLM sidecar requires a
+reasoning parser for explicit thinking budgets and an engine that supports the
+corresponding native protocol controls; it must not silently drop them.
+
 ## Measured usage and stream termination
 
 The required measurements are total prompt tokens, generated output tokens and

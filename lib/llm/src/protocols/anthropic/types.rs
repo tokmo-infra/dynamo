@@ -136,57 +136,94 @@ impl TryFrom<AnthropicCreateMessageRequest> for NvCreateChatCompletionRequest {
             .filter(|sequences| !sequences.is_empty())
             .map(dynamo_protocols::types::Stop::StringArray);
 
-        Ok(NvCreateChatCompletionRequest {
-            inner: dynamo_protocols::types::CreateChatCompletionRequest {
-                messages,
-                model: req.model,
-                temperature: req.temperature,
-                top_p: req.top_p,
-                max_completion_tokens: Some(req.max_tokens),
-                stop,
-                tools,
-                tool_choice,
-                parallel_tool_calls,
-                stream: Some(true), // Always stream internally
-                // Request cumulative usage on every chunk (not just the final
-                // one) so the Anthropic stream converter can stamp an
-                // authoritative per-chunk usage triple onto each
-                // `content_block_delta` and still report a token count if the
-                // client aborts mid-stream. Mirrors the running-usage behaviour
-                // of the OpenAI DeltaGenerator.
-                stream_options: Some(dynamo_protocols::types::ChatCompletionStreamOptions {
-                    include_usage: true,
-                    continuous_usage_stats: true,
-                }),
-                ..Default::default()
-            },
-            common: CommonExt {
-                top_k: req.top_k.map(|k| k as i32),
-                ..Default::default()
-            },
-            nvext: crate::protocols::common::extensions::parse_nvext(req.nvext)?,
-            // chat_template_args may be augmented by the Anthropic handler
-            // (anthropic.rs) after conversion — e.g., setting enable_thinking=true
-            // when a reasoning parser is configured. The conversion layer only
-            // forwards the client's explicit thinking preference here; the handler
-            // has access to parsing_options and makes the final decision.
-            chat_template_args: if req
-                .thinking
-                .as_ref()
-                .is_some_and(|t| t.thinking_type == "enabled")
-            {
-                let mut args = std::collections::HashMap::new();
-                args.insert("enable_thinking".to_string(), serde_json::Value::Bool(true));
-                Some(args)
-            } else {
-                None
-            },
-            thinking: None,
-            thinking_token_budget: None,
-            media_io_kwargs: None,
-            return_tokens_as_token_ids: None,
-            unsupported_fields: Default::default(),
-        })
+        // These are generation controls, not merely APIContext metadata. Fold
+        // them into the same canonical fields consumed by every render/backend
+        // path, before the HTTP handler adds model parsing defaults.
+        let thinking_token_budget = match req.thinking.as_ref() {
+            Some(thinking) if thinking.thinking_type == "enabled" => {
+                let budget = thinking.budget_tokens.ok_or_else(|| {
+                    anyhow::anyhow!("thinking.budget_tokens is required when thinking is enabled")
+                })?;
+                anyhow::ensure!(
+                    budget >= 1024 && budget < req.max_tokens,
+                    "thinking.budget_tokens must be >= 1024 and < max_tokens"
+                );
+                Some(budget)
+            }
+            _ => None,
+        };
+        let mut request =
+            NvCreateChatCompletionRequest {
+                inner: dynamo_protocols::types::CreateChatCompletionRequest {
+                    messages,
+                    model: req.model,
+                    temperature: req.temperature,
+                    top_p: req.top_p,
+                    max_completion_tokens: Some(req.max_tokens),
+                    stop,
+                    tools,
+                    tool_choice,
+                    parallel_tool_calls,
+                    stream: Some(true), // Always stream internally
+                    // Request cumulative usage on every chunk (not just the final
+                    // one) so the Anthropic stream converter can stamp an
+                    // authoritative per-chunk usage triple onto each
+                    // `content_block_delta` and still report a token count if the
+                    // client aborts mid-stream. Mirrors the running-usage behaviour
+                    // of the OpenAI DeltaGenerator.
+                    stream_options: Some(dynamo_protocols::types::ChatCompletionStreamOptions {
+                        include_usage: true,
+                        continuous_usage_stats: true,
+                    }),
+                    ..Default::default()
+                },
+                common: CommonExt {
+                    top_k: req.top_k.map(i32::try_from).transpose().map_err(|_| {
+                        anyhow::anyhow!("top_k exceeds the supported integer range")
+                    })?,
+                    ..Default::default()
+                },
+                nvext: crate::protocols::common::extensions::parse_nvext(req.nvext)?,
+                chat_template_args: None,
+                thinking: req
+                    .thinking
+                    .as_ref()
+                    .map(|thinking| serde_json::json!({"type": thinking.thinking_type})),
+                thinking_token_budget,
+                media_io_kwargs: None,
+                return_tokens_as_token_ids: None,
+                unsupported_fields: Default::default(),
+            };
+        if let Some(config) = req.output_config {
+            let config = config
+                .as_object()
+                .ok_or_else(|| anyhow::anyhow!("output_config must be an object"))?;
+            if let Some(effort) = config.get("effort").filter(|value| !value.is_null()) {
+                request.inner.reasoning_effort = Some(
+                    serde_json::from_value(effort.clone())
+                        .map_err(|_| anyhow::anyhow!("output_config.effort is not supported"))?,
+                );
+            }
+            if let Some(format) = config.get("format").filter(|value| !value.is_null()) {
+                anyhow::ensure!(
+                    format.get("type").and_then(serde_json::Value::as_str) == Some("json_schema"),
+                    "output_config.format.type must be json_schema"
+                );
+                let schema = format
+                    .get("schema")
+                    .filter(|value| value.is_object())
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("output_config.format.schema must be an object")
+                    })?;
+                request.inner.response_format = Some(serde_json::from_value(serde_json::json!({
+                    "type": "json_schema", "json_schema": {
+                        "name": "anthropic_output", "schema": schema, "strict": true
+                    }
+                }))?);
+            }
+        }
+        request.normalize_reasoning_template_args()?;
+        Ok(request)
     }
 }
 
@@ -870,6 +907,76 @@ pub fn chat_completion_to_anthropic_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_anthropic_generation_controls_survive_conversion() {
+        use crate::engines::ValidateRequest;
+        use crate::protocols::common::{SamplingOptionsProvider, StopConditionsProvider};
+        use serde_json::json;
+
+        let schema = json!({"type":"object", "properties": {
+            "zone": {"type":"string", "enum":["NORTH", "SOUTH"]}},
+            "required":["zone"], "additionalProperties":false});
+        for thinking in [
+            json!({"type":"disabled"}),
+            json!({"type":"enabled", "budget_tokens":1024}),
+            json!({"type":"adaptive"}),
+        ] {
+            let request: AnthropicCreateMessageRequest = serde_json::from_value(json!({
+                "model":"shared-model", "messages":[{"role":"user", "content":"hello"}],
+                "max_tokens":2048, "thinking":thinking, "output_config": {
+                    "effort":"low", "format":{"type":"json_schema", "schema":schema}}
+            }))
+            .unwrap();
+            let chat: NvCreateChatCompletionRequest = request.try_into().unwrap();
+            chat.validate().unwrap();
+            let sampling = chat.extract_sampling_options().unwrap();
+            assert_eq!(sampling.guided_decoding.unwrap().json, Some(schema.clone()));
+            let stop = chat.extract_stop_conditions().unwrap();
+            assert_eq!(stop.max_tokens, Some(2048));
+            assert_eq!(
+                stop.max_thinking_tokens,
+                thinking["budget_tokens"].as_u64().map(|v| v as u32)
+            );
+            let args = chat.chat_template_args.unwrap();
+            assert_eq!(args["reasoning_effort"], "low");
+            if thinking["type"] == "adaptive" {
+                assert_eq!(args["thinking_mode"], "adaptive");
+                assert!(!args.contains_key("enable_thinking"));
+            } else {
+                assert_eq!(args["enable_thinking"], thinking["type"] == "enabled");
+                assert_eq!(args["thinking"], thinking["type"] == "enabled");
+            }
+        }
+    }
+
+    #[test]
+    fn test_invalid_anthropic_generation_controls_are_not_dropped() {
+        use serde_json::json;
+        for extra in [
+            json!({"thinking":{"type":"unknown"}}),
+            json!({"thinking":{"type":"enabled"}}),
+            json!({"thinking":{"type":"enabled", "budget_tokens":1023}}),
+            json!({"thinking":{"type":"enabled", "budget_tokens":2048}}),
+            json!({"output_config":[]}),
+            json!({"output_config":{"effort":"unknown"}}),
+            json!({"output_config":{"format":{"type":"json_schema"}}}),
+            json!({"output_config":{"format":{"type":"json_schema", "schema":"invalid"}}}),
+            json!({"output_config":{"format":{"type":"unknown", "schema":{}}}}),
+            json!({"top_k":4294967295u32}),
+        ] {
+            let mut body = json!({"model":"shared-model", "max_tokens":2048,
+                "messages":[{"role":"user", "content":"hello"}]});
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let request: AnthropicCreateMessageRequest = serde_json::from_value(body).unwrap();
+            assert!(
+                NvCreateChatCompletionRequest::try_from(request).is_err(),
+                "{extra}"
+            );
+        }
+    }
 
     #[test]
     fn test_simple_user_message_conversion() {
