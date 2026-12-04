@@ -298,6 +298,15 @@ impl pb::inference_server::Inference for FakeVllm {
 
 #[tonic::async_trait]
 impl pb::control_server::Control for FakeVllm {
+    async fn shutdown(
+        &self,
+        _: Request<pb::ShutdownRequest>,
+    ) -> Result<Response<pb::ShutdownResponse>, Status> {
+        Err(Status::unimplemented(
+            "shutdown is not supported by the test server",
+        ))
+    }
+
     async fn get_server_info(
         &self,
         _request: Request<pb::GetServerInfoRequest>,
@@ -1071,38 +1080,191 @@ async fn aggregated_generation_converts_request_stream_and_usage() {
     );
 }
 
+async fn started_engine(
+    model: pb::ModelInfo,
+    server: pb::ServerInfo,
+) -> (FakeServer, VllmSidecarEngine) {
+    let fake = FakeServer::start(FakeVllm::default()).await;
+    *fake.service.model_info_override.lock().await = Some(model.clone());
+    *fake.service.server_info_override.lock().await = Some(server.clone());
+    let engine = engine_with_server_info(
+        &fake.endpoint,
+        DisaggregationMode::Aggregated,
+        1,
+        model,
+        server,
+    );
+    engine.start(0).await.expect("start");
+    (fake, engine)
+}
+
+// Regression: servers before vllm-proto 0.6.0 can't confirm they read the
+// reasoning gate. The sidecar must forward it only to newer servers, and must
+// not silently drop it when an older server's reasoning parser needs it.
 #[tokio::test]
-async fn reasoning_parser_args_reach_only_an_engine_without_a_reasoning_parser() {
+async fn reasoning_gate_reaches_only_servers_reporting_proto_0_6() {
     let mut request = request();
     let extra = request.extra_args.as_mut().unwrap();
     extra["reasoning_parser_kwargs"] = json!({"chat_template_kwargs": {"enable_thinking": false}});
     extra["reasoning_ended"] = json!(false);
 
-    // The fixture engine runs vLLM's `deepseek_r1` reasoning parser, which
-    // would gate the JSON schema without these settings.
-    let server = FakeServer::start(FakeVllm::default()).await;
-    let parsing = engine(
-        &server.endpoint,
-        DisaggregationMode::Aggregated,
+    let mut old_server = server_info();
+    old_server.proto_version.clear();
+    let mut no_parser = model_info();
+    no_parser.reasoning_parser.clear();
+    // The fixture engine runs vLLM's `deepseek_r1` reasoning parser.
+    for (model, server, expected) in [
+        (model_info(), server_info(), Ok(Some(false))),
+        (no_parser, old_server.clone(), Ok(None)),
+        (model_info(), old_server, Err("cannot receive")),
+    ] {
+        let (fake, engine) = started_engine(model, server).await;
+        match (collect_result(&engine, request.clone()).await, expected) {
+            (Ok(_), Ok(reasoning_ended)) => {
+                let gate = fake.service.requests.lock().await[0]
+                    .engine_reasoning_gate
+                    .clone();
+                assert_eq!(gate.and_then(|gate| gate.reasoning_ended), reasoning_ended);
+            }
+            (Err(error), Err(expected)) => {
+                assert!(error.to_string().contains(expected), "{error}");
+                assert!(fake.service.requests.lock().await.is_empty());
+            }
+            (result, expected) => panic!("expected {expected:?}, got error {:?}", result.err()),
+        }
+        engine.cleanup().await.expect("cleanup");
+    }
+}
+
+// Regression: vLLM enforces thinking budgets only with a reasoning parser,
+// and its native gRPC path ignores them silently otherwise.
+#[tokio::test]
+async fn thinking_budget_requires_engine_reasoning_parser() {
+    let mut request = request();
+    request.stop_conditions.max_thinking_tokens = Some(0);
+    let mut no_parser = model_info();
+    no_parser.reasoning_parser.clear();
+    for (model, accepted) in [(model_info(), true), (no_parser, false)] {
+        let (fake, engine) = started_engine(model, server_info()).await;
+        let result = collect_result(&engine, request.clone()).await;
+        assert_eq!(result.is_ok(), accepted, "{:?}", result.err());
+        if accepted {
+            let budget = fake.service.requests.lock().await[0]
+                .stopping
+                .as_ref()
+                .unwrap()
+                .thinking_token_budget;
+            assert_eq!(budget, Some(0));
+        }
+        engine.cleanup().await.expect("cleanup");
+    }
+}
+
+// Regression: servers before vllm-proto 0.6.0 drop the 0.5 generation controls
+// and read explicit sampling zeros as "use the model default". Requests that
+// rely on them must fail instead of silently generating without them.
+#[tokio::test]
+async fn proto_0_5_controls_require_a_server_reporting_proto_0_6() {
+    type Mutation = fn(&mut PreprocessedRequest);
+    let cases: &[(Option<&str>, Mutation)] = &[
+        (Some("bad_words_token_ids"), |r| {
+            r.extra_args.as_mut().unwrap()["sampling_options"] =
+                json!({"bad_words_token_ids": [[7]]})
+        }),
+        (Some("max_thinking_tokens"), |r| {
+            r.stop_conditions.max_thinking_tokens = Some(0)
+        }),
+        (Some("top_k=-1 or top_k=0"), |r| {
+            r.sampling_options.top_k = Some(-1)
+        }),
+        (Some("min_p=0"), |r| r.sampling_options.min_p = Some(0.0)),
+        // Nonzero top_k and min_p mean the same in both schemas.
+        (None, |_| {}),
+    ];
+    let mut old_server = server_info();
+    old_server.proto_version.clear();
+    // The fixture engine runs vLLM's `deepseek_r1` reasoning parser.
+    let (fake, engine) = started_engine(model_info(), old_server.clone()).await;
+    for &(rejected, mutate) in cases {
+        let mut request = request();
+        mutate(&mut request);
+        let result = collect_result(&engine, request).await;
+        match rejected {
+            Some(control) => {
+                let error = result.expect_err(control).to_string();
+                assert!(
+                    error.contains(control) && error.contains("reports no version"),
+                    "{error}"
+                );
+            }
+            None => {
+                result.expect("compatible controls");
+            }
+        }
+    }
+    assert_eq!(fake.service.requests.lock().await.len(), 1);
+    engine.cleanup().await.expect("cleanup");
+
+    // The prefill leg fails too, before it computes KV that decode would reject.
+    let fake = FakeServer::start(FakeVllm::default()).await;
+    *fake.service.server_info_override.lock().await = Some(old_server.clone());
+    let prefill = engine_with_server_info(
+        &fake.endpoint,
+        DisaggregationMode::Prefill,
         1,
         model_info(),
+        old_server,
     );
-    parsing.start(0).await.expect("start");
-    let error = collect_result(&parsing, request.clone())
+    prefill.start(0).await.expect("start");
+    let mut request = request();
+    request.stop_conditions.max_thinking_tokens = Some(0);
+    let error = collect_result(&prefill, request)
         .await
-        .expect_err("an engine reasoning parser needs these settings");
-    assert!(error.to_string().contains("is not supported by vLLM gRPC"));
-    parsing.cleanup().await.expect("cleanup");
+        .expect_err("prefill leg")
+        .to_string();
+    assert!(error.contains("max_thinking_tokens"), "{error}");
+    assert!(fake.service.requests.lock().await.is_empty());
+    prefill.cleanup().await.expect("cleanup");
+}
 
-    let mut info = model_info();
-    info.reasoning_parser = String::new();
-    let server = FakeServer::start(FakeVllm::default()).await;
-    *server.service.model_info_override.lock().await = Some(info.clone());
-    let token_only = engine(&server.endpoint, DisaggregationMode::Aggregated, 1, info);
-    token_only.start(0).await.expect("start");
-    collect(&token_only, request).await;
-    assert_eq!(server.service.requests.lock().await.len(), 1);
-    token_only.cleanup().await.expect("cleanup");
+// Regression: the frontend must leave reasoning out of tool grammars only when
+// vLLM's reasoning parser gates them, which needs a vllm-proto 0.6 server.
+#[tokio::test]
+async fn excludes_reasoning_policy_follows_engine_gating() {
+    let mut old_server = server_info();
+    old_server.proto_version.clear();
+    let mut no_parser = model_info();
+    no_parser.reasoning_parser.clear();
+    for (model, server, published) in [
+        (model_info(), server_info(), true),
+        (no_parser, server_info(), false),
+        (model_info(), old_server, false),
+    ] {
+        let service = FakeVllm::default();
+        *service.model_info_override.lock().await = Some(model);
+        *service.server_info_override.lock().await = Some(server);
+        let fake = FakeServer::start(service).await;
+        let argv = vec![
+            "dynamo-vllm-sidecar".to_string(),
+            "--grpc-endpoint".to_string(),
+            fake.endpoint.clone(),
+            "--grpc-startup-deadline-secs".to_string(),
+            "5".to_string(),
+        ];
+        let (engine, _) =
+            tokio::task::spawn_blocking(move || VllmSidecarEngine::from_args(Some(argv)))
+                .await
+                .expect("bootstrap task")
+                .expect("bootstrap discovery");
+        let config = engine.start(0).await.expect("start");
+        assert_eq!(
+            config.runtime_data.get(
+                dynamo_llm::local_model::runtime_config::TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY
+            ),
+            published.then_some(&json!(true))
+        );
+        engine.cleanup().await.expect("cleanup");
+    }
 }
 
 // Regression: a frontend hosting ranks 4..8 must register and route that local
@@ -2513,6 +2675,104 @@ async fn prefill_decode_handoff_is_opaque_and_repeatable() {
         let mut expected = handoff.clone();
         expected["remote_port"] = json!("20097");
         assert_eq!(decoded, expected);
+    }
+}
+
+#[tokio::test]
+async fn prefill_cached_usage_survives_grpc_and_serialized_decode_handoff() {
+    // The pinned deployment has a 0.7 engine; also exercise the first version
+    // that advertises the controls consumed by this sidecar.
+    for proto_version in ["0.6.0", "0.7.0"] {
+        for cached_tokens in [None, Some(0), Some(2)] {
+            let kv = json_to_struct_v14(
+                json!({"do_remote_prefill": true, "remote_engine_id": "prefill-0"}),
+                "kv_transfer_params",
+            )
+            .unwrap();
+            let mut prefill_output = sequence_response(true, false, Some(kv)).outputs.unwrap();
+            let finish = prefill_output.finish_info.as_mut().unwrap();
+            finish.finish_reason = pb::finish_info::FinishReason::Length as i32;
+            finish.num_cached_tokens = cached_tokens;
+            let mut decode_output = sequence_response(true, false, None).outputs.unwrap();
+            // Received P/D KV is not a client prefix-cache hit.
+            decode_output
+                .finish_info
+                .as_mut()
+                .unwrap()
+                .num_cached_tokens = Some(3);
+
+            let prefill_service = FakeVllm {
+                sequence_outputs: Some(vec![prefill_output]),
+                ..Default::default()
+            };
+            let decode_service = FakeVllm {
+                sequence_outputs: Some(vec![decode_output]),
+                ..Default::default()
+            };
+            for service in [&prefill_service, &decode_service] {
+                *service.server_info_override.lock().await = Some(pb::ServerInfo {
+                    proto_version: proto_version.to_string(),
+                    ..server_info()
+                });
+            }
+            let prefill_server = FakeServer::start(prefill_service).await;
+            let decode_server = FakeServer::start(decode_service).await;
+            let prefill = engine(
+                &prefill_server.endpoint,
+                DisaggregationMode::Prefill,
+                1,
+                model_info(),
+            );
+            let decode = engine(
+                &decode_server.endpoint,
+                DisaggregationMode::Decode,
+                1,
+                model_info(),
+            );
+            prefill.start(0).await.unwrap();
+            decode.start(1).await.unwrap();
+
+            let prefill_outputs = collect(&prefill, minimal_request()).await;
+            assert_eq!(prefill_outputs.len(), 1);
+            let terminal = &prefill_outputs[0];
+            assert_eq!(terminal.finish_reason, Some(FinishReason::Length));
+            let prefill_usage = terminal.completion_usage.as_ref().unwrap();
+            assert_eq!(prefill_usage.prompt_tokens, 3);
+            assert_eq!(prefill_usage.completion_tokens, 0);
+            let handoff = PrefillResult {
+                disaggregated_params: terminal.disaggregated_params.clone().unwrap(),
+                prompt_tokens_details: prefill_usage.prompt_tokens_details.clone(),
+            };
+            let mut decode_request = minimal_request();
+            decode_request.prefill_result =
+                Some(serde_json::from_slice(&serde_json::to_vec(&handoff).unwrap()).unwrap());
+            let decode_outputs = collect(&decode, decode_request).await;
+            let usage = decode_outputs
+                .last()
+                .unwrap()
+                .completion_usage
+                .as_ref()
+                .unwrap();
+            assert_eq!(
+                (
+                    usage.prompt_tokens,
+                    usage.completion_tokens,
+                    usage.total_tokens
+                ),
+                (3, 1, 4)
+            );
+            assert_eq!(
+                usage
+                    .prompt_tokens_details
+                    .as_ref()
+                    .and_then(|d| d.cached_tokens),
+                cached_tokens
+            );
+            assert_eq!(prefill_server.service.requests.lock().await.len(), 1);
+            assert_eq!(decode_server.service.requests.lock().await.len(), 1);
+            prefill.cleanup().await.unwrap();
+            decode.cleanup().await.unwrap();
+        }
     }
 }
 

@@ -194,6 +194,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn handoff_preserves_known_zero_and_unknown_cached_usage() {
+        use dynamo_protocols::types::{CompletionUsage, PromptTokensDetails};
+
+        for cached_tokens in [None, Some(0), Some(2)] {
+            // Some backends report usage with the handoff, others in a trailing
+            // frame. Neither path may replace an absent count with zero.
+            for trailing_usage in [false, true] {
+                let usage = CompletionUsage {
+                    prompt_tokens: 3,
+                    completion_tokens: 0,
+                    total_tokens: 3,
+                    prompt_tokens_details: cached_tokens.map(|cached_tokens| PromptTokensDetails {
+                        cached_tokens: Some(cached_tokens),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                };
+                let mut output = LLMEngineOutput {
+                    disaggregated_params: Some(json!({"remote_engine_id": "prefill-0"})),
+                    finish_reason: Some(FinishReason::Length),
+                    ..Default::default()
+                };
+                if !trailing_usage {
+                    output.completion_usage = Some(usage.clone());
+                }
+                let mut items = vec![Annotated::from_data(output)];
+                if trailing_usage {
+                    items.push(Annotated::from_data(LLMEngineOutput {
+                        completion_usage: Some(usage),
+                        ..Default::default()
+                    }));
+                }
+                let completion =
+                    PrefillRouter::consume_prefill_stream(prefill_stream(items), None, None)
+                        .await
+                        .unwrap();
+                let PrefillCompletion::Handoff { result, .. } = completion else {
+                    panic!("Length must hand off to decode");
+                };
+                assert_eq!(
+                    result
+                        .prompt_tokens_details
+                        .and_then(|details| details.cached_tokens),
+                    cached_tokens,
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn bootstrap_tail_failures_reach_completion_observer() {
         for failure in [
             Annotated::from_error("connection closed during prefill"),

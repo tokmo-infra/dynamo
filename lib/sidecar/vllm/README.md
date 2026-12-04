@@ -122,9 +122,36 @@ to that port to trusted consumers because KV events contain request token IDs.
 
 ### Native Generate compatibility
 
-`vllm-proto 0.3.0` does not include the native sampling JSON extension proposed in [vLLM #56421](https://github.com/vllm-project/vllm/pull/56421), so the sidecar projects typed controls into the gRPC request and advertises `vllm_inference_v1_generate`. During rolling upgrades, v1.4 frontends can supply the legacy `extra_args.vllm_tito.sampling_params` envelope; canonical typed fields take precedence when both are present. Requests that rely on distinctions proto 0.3 cannot represent, such as explicit `top_k=0`, `top_k=-1`, or `min_p=0`, fail explicitly instead of silently changing sampling behavior.
+The sidecar pins `vllm-proto 0.6.0`, projects typed controls into the gRPC request,
+and advertises `vllm_inference_v1_generate`. During rolling upgrades, v1.4
+frontends can supply the legacy `extra_args.vllm_tito.sampling_params` envelope;
+canonical typed fields take precedence when both are present.
+
+The server's `proto_version` must report 0.6.0 or later for explicit `top_k=0`,
+`top_k=-1`, `min_p=0`, forbidden token sequences, and thinking budgets. Earlier
+servers cannot reliably distinguish these controls from defaults, so requests
+using them fail explicitly. Ordinary requests remain compatible with servers
+that omit the version.
 
 Prefill and encode use their canonical one-token request and do not apply decode sampling controls.
+
+### Prefix-cache usage
+
+When the engine reports `FinishInfo.num_cached_tokens`, the sidecar includes it
+in `completion_usage.prompt_tokens_details.cached_tokens`. An omitted count
+remains unknown; an explicit zero remains zero. Counts greater than the actual
+prompt length fail as a backend protocol error rather than being clamped.
+
+In P/D mode, the prefill leg's count travels through `PrefillResult` and is the
+only source for decode's final cache usage. The decode engine also counts KV
+received from prefill as cached, so its own count cannot measure prefix reuse.
+If prefill reports no count, decode leaves the count unknown even when its
+engine reports one. Cancellation retains known prefill usage and observed
+completion tokens; it does not invent a missing engine count.
+
+These are worker-level guarantees. HTTP protocol projections must separately
+preserve unknown values or report their incompleteness; this change does not
+establish cache-write accounting, cache TTL, or exact standalone token counting.
 
 ### Runtime compatibility
 
@@ -188,20 +215,22 @@ the response twice.
 When these flags and environment variables are absent, the sidecar advertises no
 parsers. It does not infer Dynamo parser settings from vLLM's native parser names.
 
-Dynamo parsers need vLLM to run without its own reasoning parser, so start
-`vllm-rs` with `--reasoning-parser none`, as the launch scripts and deploy
-examples do. vLLM's reasoning parser decides where structured output starts from
-per-request reasoning metadata (`reasoning_ended` / `reasoning_parser_kwargs`)
-that the gRPC protocol cannot carry. If a Dynamo parser flag is set and vLLM
-reports its own reasoning parser, the sidecar exits at startup. With no engine
-reasoning parser, vLLM never reads that metadata, so the sidecar removes it, and
-vLLM applies structured output, such as a JSON schema or a required or named
-`tool_choice`, from the first output token. If vLLM runs its own reasoning
-parser, a request that carries this metadata still fails.
+Servers reporting proto 0.6.0 or later can receive the frontend's per-request
+reasoning metadata (`reasoning_ended` / `reasoning_parser_kwargs`). With a native
+vLLM reasoning parser, the engine uses this gate to apply tool and structured
+output grammars after reasoning; Dynamo still parses the generated output.
+Thinking budgets also require that native parser. Older servers cannot receive
+the gate and must run with `--reasoning-parser none` when Dynamo parsers are set.
 
-Requests that require visible stop-token preservation or `max_thinking_tokens`
-still fail explicitly in the gRPC request converter. These limitations affect
-some tool terminators, such as `harmony` tool calls.
+With no native reasoning parser, the engine does not use the gate metadata;
+the sidecar rejects thinking budgets and warns that grammars apply from the first
+generated token. Model-specific reasoning plus tool/schema combinations still need
+behavioral validation. Updating this dependency does not change engine launch
+flags or establish that a deployed model supports these combinations.
+
+When a parser requires visible stop tokens, the sidecar returns token IDs for
+Dynamo to decode instead of using vLLM's text, which omits terminal stop tokens.
+Requests that combine this mode with native-only text controls fail explicitly.
 
 ### RL workflows
 
