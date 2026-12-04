@@ -16,7 +16,7 @@ use uuid::Uuid;
 use super::types::{
     AnthropicDelta, AnthropicErrorBody, AnthropicMessageDeltaBody, AnthropicMessageResponse,
     AnthropicResponseContentBlock, AnthropicStopReason, AnthropicStreamEvent, AnthropicUsage,
-    completion_usage_to_anthropic, new_tool_use_id,
+    anthropic_finish_reason, completion_usage_to_anthropic, new_tool_use_id,
 };
 use crate::protocols::openai::chat_completions::NvCreateChatCompletionStreamResponse;
 use crate::protocols::unified::AnthropicContext;
@@ -55,6 +55,7 @@ pub struct AnthropicStreamConverter {
     next_block_index: u32,
     // Stop reason
     stop_reason: Option<AnthropicStopReason>,
+    stop_sequence: Option<String>,
 }
 
 /// Text that arrived after `after_calls` tool calls had started.
@@ -115,6 +116,7 @@ impl AnthropicStreamConverter {
             tool_flush_requested: false,
             next_block_index: 0,
             stop_reason: None,
+            stop_sequence: None,
         }
     }
 
@@ -527,19 +529,9 @@ impl AnthropicStreamConverter {
                     dynamo_protocols::types::FinishReason::ToolCalls
                         | dynamo_protocols::types::FinishReason::FunctionCall
                 );
-                self.stop_reason = Some(match fr {
-                    dynamo_protocols::types::FinishReason::Stop => AnthropicStopReason::EndTurn,
-                    dynamo_protocols::types::FinishReason::Length => AnthropicStopReason::MaxTokens,
-                    dynamo_protocols::types::FinishReason::ToolCalls => {
-                        AnthropicStopReason::ToolUse
-                    }
-                    dynamo_protocols::types::FinishReason::ContentFilter => {
-                        AnthropicStopReason::Refusal
-                    }
-                    dynamo_protocols::types::FinishReason::FunctionCall => {
-                        AnthropicStopReason::ToolUse
-                    }
-                });
+                let (reason, sequence) = anthropic_finish_reason(fr, chunk.nvext.as_ref());
+                self.stop_reason = Some(reason);
+                self.stop_sequence = sequence;
             }
 
             // Handle reasoning/thinking content deltas
@@ -723,7 +715,7 @@ impl AnthropicStreamConverter {
         let message_delta = AnthropicStreamEvent::MessageDelta {
             delta: AnthropicMessageDeltaBody {
                 stop_reason: self.stop_reason.clone(),
-                stop_sequence: None,
+                stop_sequence: self.stop_sequence.clone(),
             },
             usage: self.usage.clone(),
         };
@@ -897,19 +889,9 @@ impl AnthropicStreamConverter {
                     dynamo_protocols::types::FinishReason::ToolCalls
                         | dynamo_protocols::types::FinishReason::FunctionCall
                 );
-                self.stop_reason = Some(match fr {
-                    dynamo_protocols::types::FinishReason::Stop => AnthropicStopReason::EndTurn,
-                    dynamo_protocols::types::FinishReason::Length => AnthropicStopReason::MaxTokens,
-                    dynamo_protocols::types::FinishReason::ToolCalls => {
-                        AnthropicStopReason::ToolUse
-                    }
-                    dynamo_protocols::types::FinishReason::ContentFilter => {
-                        AnthropicStopReason::Refusal
-                    }
-                    dynamo_protocols::types::FinishReason::FunctionCall => {
-                        AnthropicStopReason::ToolUse
-                    }
-                });
+                let (reason, sequence) = anthropic_finish_reason(fr, chunk.nvext.as_ref());
+                self.stop_reason = Some(reason);
+                self.stop_sequence = sequence;
             }
 
             // Handle reasoning/thinking content deltas
@@ -1071,7 +1053,7 @@ impl AnthropicStreamConverter {
         let ev = AnthropicStreamEvent::MessageDelta {
             delta: AnthropicMessageDeltaBody {
                 stop_reason: self.stop_reason.clone(),
-                stop_sequence: None,
+                stop_sequence: self.stop_sequence.clone(),
             },
             usage: self.usage.clone(),
         };
@@ -1206,6 +1188,77 @@ mod tests {
             .filter_map(|line| line.strip_prefix("data: "))
             .map(|data| serde_json::from_str(data).unwrap())
             .collect()
+    }
+
+    #[tokio::test]
+    async fn custom_stop_survives_real_sse_and_json_aggregation() {
+        use super::super::types::chat_completion_to_anthropic_response;
+        use crate::protocols::openai::chat_completions::aggregator::DeltaAggregator;
+        use crate::protocols::{Annotated, openai::ParsingOptions};
+        use serde_json::json;
+
+        for (finish, metadata, expected, sequence) in [
+            (
+                FinishReason::Stop,
+                json!("|HALT|"),
+                "stop_sequence",
+                json!("|HALT|"),
+            ),
+            (FinishReason::Stop, json!(123), "end_turn", json!(null)),
+            (FinishReason::Stop, json!(null), "end_turn", json!(null)),
+            (FinishReason::Stop, json!(""), "end_turn", json!(null)),
+            (
+                FinishReason::Length,
+                json!("|HALT|"),
+                "max_tokens",
+                json!(null),
+            ),
+            (
+                FinishReason::ContentFilter,
+                json!("|HALT|"),
+                "refusal",
+                json!(null),
+            ),
+        ] {
+            let mut terminal = finish_chunk(finish);
+            terminal.nvext = Some(json!({"stop_reason": metadata}));
+            let mut usage = text_chunk("");
+            usage.inner.choices.clear();
+            usage.inner.usage = Some(CompletionUsage {
+                prompt_tokens: 10,
+                completion_tokens: 3,
+                total_tokens: 13,
+                ..Default::default()
+            });
+            let chunks = vec![text_chunk("ALPHA"), terminal, usage];
+            let mut converter = AnthropicStreamConverter::new("test".into(), 10);
+            let mut events = converter.emit_start_events();
+            for chunk in &chunks {
+                converter.append_chunk_events(chunk, &mut events);
+            }
+            converter.append_end_events(&mut events);
+            let events = sse_values(events).await;
+            let delta = events
+                .iter()
+                .find(|e| e["type"] == "message_delta")
+                .unwrap();
+            assert_eq!(delta["delta"]["stop_reason"], expected);
+            assert_eq!(delta["delta"]["stop_sequence"], sequence);
+            assert_eq!(events.last().unwrap()["type"], "message_stop");
+            let aggregated = DeltaAggregator::apply(
+                futures::stream::iter(chunks.into_iter().map(Annotated::from_data)),
+                ParsingOptions::default(),
+            )
+            .await
+            .unwrap();
+            let response = serde_json::to_value(chat_completion_to_anthropic_response(
+                aggregated, "test", None,
+            ))
+            .unwrap();
+            assert_eq!(response["stop_reason"], expected);
+            assert_eq!(response["stop_sequence"], sequence);
+            assert_eq!(response["usage"]["output_tokens"], 3);
+        }
     }
 
     #[rstest::rstest]

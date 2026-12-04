@@ -222,6 +222,19 @@ impl TryFrom<AnthropicCreateMessageRequest> for NvCreateChatCompletionRequest {
                 }))?);
             }
         }
+        // The Messages response requires the *matched* string, not merely
+        // finish_reason=stop. Request that backend fact over the existing
+        // internal metadata channel; do not infer a match from requested stops.
+        if request.inner.stop.is_some() {
+            let fields = request
+                .nvext
+                .get_or_insert_with(Default::default)
+                .extra_fields
+                .get_or_insert_with(Vec::new);
+            if !fields.iter().any(|field| field == "stop_reason") {
+                fields.push("stop_reason".to_string());
+            }
+        }
         request.normalize_reasoning_template_args()?;
         Ok(request)
     }
@@ -767,6 +780,30 @@ fn ends_on_a_finished_value(trimmed: &str) -> bool {
         || tail.ends_with("null")
 }
 
+/// Translate the engine's terminal fact, preserving a matched custom string.
+pub(super) fn anthropic_finish_reason(
+    reason: &dynamo_protocols::types::FinishReason,
+    metadata: Option<&serde_json::Value>,
+) -> (AnthropicStopReason, Option<String>) {
+    use dynamo_protocols::types::FinishReason;
+    let sequence = metadata
+        .and_then(|value| value.get("stop_reason"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.is_empty());
+    match reason {
+        FinishReason::Stop if sequence.is_some() => (
+            AnthropicStopReason::StopSequence,
+            sequence.map(str::to_owned),
+        ),
+        FinishReason::Stop => (AnthropicStopReason::EndTurn, None),
+        FinishReason::Length => (AnthropicStopReason::MaxTokens, None),
+        FinishReason::ToolCalls | FinishReason::FunctionCall => {
+            (AnthropicStopReason::ToolUse, None)
+        }
+        FinishReason::ContentFilter => (AnthropicStopReason::Refusal, None),
+    }
+}
+
 /// Convert a completed chat completion response into an Anthropic Messages response.
 pub fn chat_completion_to_anthropic_response(
     chat_resp: NvCreateChatCompletionResponse,
@@ -779,6 +816,7 @@ pub fn chat_completion_to_anthropic_response(
     let choice = chat_resp.inner.choices.into_iter().next();
     let mut content = Vec::new();
     let mut stop_reason = None;
+    let mut stop_sequence = None;
 
     if let Some(choice) = choice {
         // Only the token limit means that a call may have been cut off. The loop
@@ -789,14 +827,11 @@ pub fn chat_completion_to_anthropic_response(
             Some(dynamo_protocols::types::FinishReason::Length)
         );
 
-        // Map finish_reason
-        stop_reason = choice.finish_reason.map(|fr| match fr {
-            dynamo_protocols::types::FinishReason::Stop => AnthropicStopReason::EndTurn,
-            dynamo_protocols::types::FinishReason::Length => AnthropicStopReason::MaxTokens,
-            dynamo_protocols::types::FinishReason::ToolCalls => AnthropicStopReason::ToolUse,
-            dynamo_protocols::types::FinishReason::ContentFilter => AnthropicStopReason::Refusal,
-            dynamo_protocols::types::FinishReason::FunctionCall => AnthropicStopReason::ToolUse,
-        });
+        if let Some(reason) = choice.finish_reason.as_ref() {
+            let (mapped, sequence) = anthropic_finish_reason(reason, chat_resp.nvext.as_ref());
+            stop_reason = Some(mapped);
+            stop_sequence = sequence;
+        }
 
         // Extract tool calls
         if let Some(tool_calls) = choice.message.tool_calls {
@@ -899,7 +934,7 @@ pub fn chat_completion_to_anthropic_response(
         content,
         model: model.to_string(),
         stop_reason,
-        stop_sequence: None,
+        stop_sequence,
         usage,
     }
 }
@@ -1271,6 +1306,10 @@ mod tests {
 
         let chat_req: NvCreateChatCompletionRequest = req.try_into().unwrap();
         assert!(chat_req.inner.stop.is_some());
+        assert_eq!(
+            chat_req.nvext.as_ref().unwrap().extra_fields.as_deref(),
+            Some(["stop_reason".to_string()].as_slice())
+        );
     }
 
     #[test]
