@@ -1367,27 +1367,34 @@ fn preprocessed_features_cannot_mix_with_raw_media() {
 
 #[test]
 fn frontend_router_metadata_does_not_require_engine_support() {
-    let baseline = build_generate_request(
-        request(),
-        "request-1".to_string(),
+    for mode in [
         DisaggregationMode::Aggregated,
-    )
-    .unwrap();
-    for (fields, is_supported) in [
-        (json!(["worker_id", "timing"]), true),
-        (json!(["worker_id", "engine_data"]), false),
+        DisaggregationMode::Prefill,
+        DisaggregationMode::Decode,
     ] {
-        let mut request = request();
-        request.extra_args.as_mut().unwrap()["nvext"]["extra_fields"] = fields;
-        let result = build_generate_request(
-            request,
-            "request-1".to_string(),
-            DisaggregationMode::Aggregated,
-        );
-        if is_supported {
-            assert_eq!(result.unwrap(), baseline);
+        let base_request = if mode.is_decode() {
+            decode_request()
         } else {
-            assert!(result.is_err());
+            request()
+        };
+        let baseline =
+            build_generate_request(base_request.clone(), "request-1".to_string(), mode).unwrap();
+        for (fields, is_supported) in [
+            (json!(["worker_id", "timing"]), true),
+            (json!(["stop_reason"]), true),
+            (json!(["worker_id", "timing", "stop_reason"]), true),
+            (json!(["worker_id", "engine_data"]), false),
+            (json!(["stop_reason", "engine_data"]), false),
+            (json!(["stop_reason", 3]), false),
+        ] {
+            let mut request = base_request.clone();
+            request.extra_args.as_mut().unwrap()["nvext"]["extra_fields"] = fields;
+            let result = build_generate_request(request, "request-1".to_string(), mode);
+            if is_supported {
+                assert_eq!(result.unwrap(), baseline);
+            } else {
+                assert!(result.is_err());
+            }
         }
     }
 }
