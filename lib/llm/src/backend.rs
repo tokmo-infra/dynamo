@@ -540,6 +540,13 @@ impl
                         data.finish_reason = finish_reason;
                         data.stop_reason = stop_reason.or(data.stop_reason);
                     }
+                    // Token-only workers may supply the terminal reason without
+                    // a locally detectable stop (including an empty trailer).
+                    // Record that real terminal just like the decoded-text path;
+                    // otherwise strict EOF validation rejects a completed stream.
+                    if data.finish_reason.is_some() {
+                        state.finished_choices.insert(choice_idx);
+                    }
                     data.text = text;
 
                     // A tokenizer-free engine can return tokens past a local
@@ -2040,6 +2047,68 @@ mod tests {
                 .iter()
                 .all(|o| o.data.as_ref().is_none_or(|d| d.finish_reason.is_none()))
         );
+    }
+
+    #[tokio::test]
+    async fn measured_usage_accepts_token_only_worker_terminals() {
+        for terminal in [
+            FinishReason::Stop,
+            FinishReason::Length,
+            FinishReason::Error("worker failed".to_string()),
+        ] {
+            for terminal_ids in [vec![], vec![2]] {
+                let tokenizer: Arc<dyn traits::Tokenizer> = Arc::new(JailingTokenizer);
+                let backend = Backend::from_tokenizer(Tokenizer::from(tokenizer));
+                let mut request = jailing_request(2);
+                request.output_options.require_terminal = Some(true);
+                let engine: ServerStreamingEngine<PreprocessedRequest, Annotated<LLMEngineOutput>> =
+                    Arc::new(SyntheticSglangStopEngine {
+                        outputs: Some(vec![
+                            LLMEngineOutput {
+                                index: Some(0),
+                                token_ids: vec![1, 2],
+                                ..Default::default()
+                            },
+                            LLMEngineOutput {
+                                index: Some(1),
+                                token_ids: vec![1],
+                                ..Default::default()
+                            },
+                            // gRPC workers can report a stop with no decoded text,
+                            // with the last IDs or in a separate empty trailer.
+                            LLMEngineOutput {
+                                index: Some(0),
+                                finish_reason: Some(terminal.clone()),
+                                ..Default::default()
+                            },
+                            LLMEngineOutput {
+                                index: Some(1),
+                                token_ids: terminal_ids.clone(),
+                                finish_reason: Some(terminal.clone()),
+                                ..Default::default()
+                            },
+                        ]),
+                    });
+                let stream = Operator::generate(backend.as_ref(), SingleIn::new(request), engine)
+                    .await
+                    .unwrap();
+                let outputs: Vec<_> = stream.collect().await;
+                assert!(outputs.iter().all(|o| o.error.is_none()), "{outputs:?}");
+                assert_eq!(outputs.len(), 4, "no synthetic EOF chunks: {outputs:?}");
+                for index in 0..2 {
+                    let finishes: Vec<_> = outputs
+                        .iter()
+                        .filter_map(|o| o.data.as_ref())
+                        .filter(|d| d.index == Some(index) && d.finish_reason.is_some())
+                        .collect();
+                    assert_eq!(finishes.len(), 1);
+                    assert_eq!(finishes[0].finish_reason, Some(terminal.clone()));
+                    if index == 0 || !terminal_ids.is_empty() {
+                        assert_eq!(finishes[0].text.as_deref(), Some("STOP"));
+                    }
+                }
+            }
+        }
     }
 
     struct ErrorThenBareEofEngine;
