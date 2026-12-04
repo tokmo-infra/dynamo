@@ -27,6 +27,8 @@ const OTHER: u32 = 16;
 // prefix-matching regression test below.
 const A: u32 = 20;
 const B: u32 = 21;
+const THINK_END_1: u32 = 30;
+const THINK_END_2: u32 = 31;
 
 struct TestTokenizer;
 
@@ -58,6 +60,8 @@ impl tokenizer_traits::Decoder for TestTokenizer {
                 OTHER => Some("there"),
                 A => Some("a"),
                 B => Some("b"),
+                THINK_END_1 => Some("</thi"),
+                THINK_END_2 => Some("nk>"),
                 _ => Some("?"),
             })
             .collect();
@@ -100,6 +104,81 @@ fn normal_completion_no_stop() {
 
     assert_eq!(result.text.as_deref(), Some("hithere"));
     assert!(result.stop_trigger.is_none());
+}
+
+fn gated_decoder(min_tokens: Option<u32>) -> Decoder {
+    let tokenizer: Arc<dyn tokenizer_traits::Tokenizer> = Arc::new(TestTokenizer);
+    Decoder::new(
+        tokenizers::DecodeStream::new(tokenizer, &[], false),
+        StopConditions {
+            stop: Some(vec!["STOP".into()]),
+            stop_after_token_ids: Some(vec![THINK_END_1, THINK_END_2]),
+            stop_token_ids_hidden: Some(vec![EOS]),
+            min_tokens,
+            ..Default::default()
+        },
+        false,
+        false,
+        None,
+        None,
+    )
+}
+
+#[test]
+fn answer_stop_ignores_reasoning_and_matches_after_split_delimiter() {
+    let mut decoder = gated_decoder(None);
+    let reasoning = decoder.process_token_ids(&[HI, STOP, THINK_END_1]).unwrap();
+    assert_eq!(reasoning.text.as_deref(), Some("hiSTOP</thi"));
+    assert!(reasoning.stop_trigger.is_none());
+    let closing = decoder.process_token_ids(&[THINK_END_2]).unwrap();
+    assert_eq!(closing.text.as_deref(), Some("nk>"));
+    let answer = decoder.process_token_ids(&[THERE, STOP, HI]).unwrap();
+    assert_eq!(answer.text.as_deref(), Some("there"));
+    assert!(
+        matches!(answer.stop_trigger, Some(StopTrigger::HiddenStopSequenceDetected(s)) if s == "STOP")
+    );
+    assert_eq!(answer.tokens.len(), 2);
+}
+
+#[test]
+fn answer_stop_gate_keeps_eos_and_tracks_delimiter_before_min_tokens() {
+    let mut decoder = gated_decoder(None);
+    let eos = decoder.process_token_ids(&[STOP, EOS]).unwrap();
+    assert!(matches!(
+        eos.stop_trigger,
+        Some(StopTrigger::HiddenStopTokenDetected(EOS))
+    ));
+    let mut decoder = gated_decoder(Some(3));
+    decoder
+        .process_token_ids(&[THINK_END_1, THINK_END_2, HI])
+        .unwrap();
+    assert!(
+        decoder
+            .process_token_ids(&[STOP])
+            .unwrap()
+            .stop_trigger
+            .is_some()
+    );
+}
+
+#[test]
+fn answer_stop_gate_recovers_from_an_unfinished_delimiter() {
+    let mut decoder = gated_decoder(None);
+    assert!(
+        decoder
+            .process_token_ids(&[THINK_END_1, STOP, THINK_END_1])
+            .unwrap()
+            .stop_trigger
+            .is_none()
+    );
+    decoder.process_token_ids(&[THINK_END_2]).unwrap();
+    assert!(
+        decoder
+            .process_token_ids(&[STOP])
+            .unwrap()
+            .stop_trigger
+            .is_some()
+    );
 }
 
 #[test]

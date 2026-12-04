@@ -76,9 +76,14 @@ pub(crate) fn request_has_multimodal_input(request: &PreprocessedRequest) -> boo
 fn requires_frontend_decode(request: &PreprocessedRequest) -> bool {
     request
         .stop_conditions
-        .stop_token_ids_visible
+        .stop_after_token_ids
         .as_ref()
         .is_some_and(|ids| !ids.is_empty())
+        || request
+            .stop_conditions
+            .stop_token_ids_visible
+            .as_ref()
+            .is_some_and(|ids| !ids.is_empty())
 }
 
 pub(crate) fn build_generate_request(
@@ -268,7 +273,17 @@ pub(crate) fn build_generate_request(
                 stop_conditions.stop_token_ids_hidden,
                 stop_conditions.stop_token_ids_visible,
             ),
-            stop_strings: stop_conditions.stop.unwrap_or_default(),
+            // The frontend owns gated strings. Sending them to vLLM would stop
+            // reasoning before the answer delimiter is ever generated.
+            stop_strings: if stop_conditions
+                .stop_after_token_ids
+                .as_ref()
+                .is_some_and(|ids| !ids.is_empty())
+            {
+                Vec::new()
+            } else {
+                stop_conditions.stop.unwrap_or_default()
+            },
             include_stop_strings: sampling.include_stop_str_in_output.unwrap_or(false),
             ignore_eos: stop_conditions.ignore_eos.unwrap_or(false),
             thinking_token_budget: stop_conditions.max_thinking_tokens.map(i64::from),
@@ -1449,6 +1464,9 @@ pub(crate) struct ResponseState {
     user_stop_token_ids: Vec<u32>,
     hidden_stop_token_ids: Vec<u32>,
     use_native_text: bool,
+    report_partial_usage: bool,
+    require_measured_usage: bool,
+    prompt_measurement_seen: bool,
 }
 
 impl ResponseState {
@@ -1473,6 +1491,14 @@ impl ResponseState {
             // Native text excludes terminal stop tokens, but token IDs retain
             // them. Use Dynamo's existing decoder when a parser needs one.
             use_native_text: !requires_frontend_decode(request),
+            report_partial_usage: request.output_options.require_terminal == Some(true)
+                || request
+                    .stop_conditions
+                    .stop_after_token_ids
+                    .as_ref()
+                    .is_some_and(|ids| !ids.is_empty()),
+            require_measured_usage: request.output_options.require_terminal == Some(true),
+            prompt_measurement_seen: false,
             user_stop_token_ids: request
                 .stop_conditions
                 .stop_token_ids
@@ -1500,6 +1526,11 @@ impl ResponseState {
         completion_tokens: u32,
         engine_cached_tokens: Option<u32>,
     ) -> Result<CompletionUsage, DynamoError> {
+        if self.require_measured_usage && self.has_media && !self.prompt_measurement_seen {
+            return Err(client::protocol_error(
+                "backend omitted measured multimodal prompt information",
+            ));
+        }
         // A decode engine counts the KV received from prefill as cached, which
         // would read as a ~100% hit on every disaggregated request. The prefill
         // leg is the only source there, even when it reported no count.
@@ -1594,6 +1625,18 @@ impl ResponseState {
         }
 
         let Some(finish) = finish_info else {
+            if self.report_partial_usage
+                && !self.mode.is_prefill()
+                && !self.mode.is_encode()
+                && (!self.has_media || self.prompt_measurement_seen)
+            {
+                // A frontend stop can cancel before vLLM emits FinishInfo. Carry
+                // measured IDs and the P leg's hit count on those partial chunks.
+                // Strict gateway streams also need these counts before the
+                // final frame. Unknown cache usage remains unknown.
+                mapped.completion_usage =
+                    Some(self.completion_usage(self.completion_tokens, None)?);
+            }
             return if self.mode.is_prefill() || self.mode.is_encode() || num_tokens == 0 {
                 Ok(None)
             } else {
@@ -1710,6 +1753,7 @@ impl ResponseState {
     }
 
     fn consume_prompt_info(&mut self, prompt: pb::PromptInfo) -> Result<(), DynamoError> {
+        self.prompt_measurement_seen = true;
         if prompt.num_prompt_tokens != self.prompt_tokens {
             if !self.has_media {
                 return Err(client::protocol_error(format!(

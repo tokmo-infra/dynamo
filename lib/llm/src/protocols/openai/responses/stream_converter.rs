@@ -65,6 +65,7 @@ pub struct ResponseStreamConverter {
     next_output_index: u32,
     // Usage stats from the backend's final chunk
     usage: Option<ResponseUsage>,
+    measured_reasoning_tokens: Option<u32>,
     // The backend ended with a terminal reason that is not success-like.
     incomplete_reason: Option<&'static str>,
     terminal_failure_emitted: bool,
@@ -145,6 +146,7 @@ impl ResponseStreamConverter {
             function_call_items: Vec::new(),
             next_output_index: 0,
             usage: None,
+            measured_reasoning_tokens: None,
             incomplete_reason: None,
             terminal_failure_emitted: false,
         }
@@ -397,6 +399,10 @@ impl ResponseStreamConverter {
 
         // Capture usage stats from the final chunk (sent when stream_options.include_usage=true)
         if let Some(ref u) = chunk.inner.usage {
+            self.measured_reasoning_tokens = u
+                .completion_tokens_details
+                .as_ref()
+                .and_then(|d| d.reasoning_tokens);
             self.usage = Some(ResponseUsage {
                 input_tokens: u.prompt_tokens,
                 input_tokens_details: InputTokenDetails {
@@ -989,6 +995,36 @@ impl ResponseStreamConverter {
     }
 
     fn serialize_event_data(
+        &self,
+        event: &ResponseStreamEvent,
+    ) -> Result<String, serde_json::Error> {
+        let serialized = self.serialize_event_data_legacy(event)?;
+        // Only lifecycle events contain usage. Ordinary deltas stay on the
+        // existing direct serializer and incur no JSON tree allocation.
+        if self.params.require_measured_usage
+            && matches!(
+                event,
+                ResponseStreamEvent::ResponseCreated(_)
+                    | ResponseStreamEvent::ResponseInProgress(_)
+                    | ResponseStreamEvent::ResponseCompleted(_)
+                    | ResponseStreamEvent::ResponseFailed(_)
+                    | ResponseStreamEvent::ResponseIncomplete(_)
+                    | ResponseStreamEvent::ResponseQueued(_)
+            )
+        {
+            let mut value: serde_json::Value = serde_json::from_str(&serialized)?;
+            if let Some(response) = value
+                .get_mut("response")
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                super::patch_measured_usage(response, self.measured_reasoning_tokens);
+            }
+            return serde_json::to_string(&value);
+        }
+        Ok(serialized)
+    }
+
+    fn serialize_event_data_legacy(
         &self,
         event: &ResponseStreamEvent,
     ) -> Result<String, serde_json::Error> {

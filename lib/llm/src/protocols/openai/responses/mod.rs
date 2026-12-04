@@ -75,10 +75,20 @@ pub struct NvCreateResponse {
     /// `thinking_token_budget` sampling parameter when supported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_token_budget: Option<u32>,
+
+    /// Gateway extension: user stop strings, executed by the same backend path
+    /// as Chat `stop` and Messages `stop_sequences`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Object)]
+    pub stop: Option<dynamo_protocols::types::Stop>,
 }
 
 #[derive(ToSchema, Deserialize, Validate, Debug, Clone)]
 pub struct NvResponse {
+    #[serde(skip)]
+    pub require_measured_usage: bool,
+    #[serde(skip)]
+    pub measured_reasoning_tokens: Option<u32>,
     /// Flattened Response fields (includes upstream + extended spec fields).
     #[serde(flatten)]
     #[schema(value_type = Object)]
@@ -157,7 +167,27 @@ impl Serialize for NvResponse {
             obj.insert("nvext".into(), nvext.clone());
         }
 
+        if self.require_measured_usage {
+            patch_measured_usage(obj, self.measured_reasoning_tokens);
+        }
         value.serialize(serializer)
+    }
+}
+
+/// The gateway contract uses null for unmeasured details, never synthetic zero.
+/// Required prompt/output/cache-read counts have already passed the stream guard.
+pub(super) fn patch_measured_usage(
+    obj: &mut serde_json::Map<String, serde_json::Value>,
+    reasoning: Option<u32>,
+) {
+    if let Some(usage) = obj
+        .get_mut("usage")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        usage.insert(
+            "output_tokens_details".into(),
+            serde_json::json!({"reasoning_tokens": reasoning}),
+        );
     }
 }
 
@@ -236,7 +266,11 @@ impl OpenAIStopConditionsProvider for NvCreateResponse {
     }
 
     fn get_stop(&self) -> Option<Vec<String>> {
-        None
+        self.stop.as_ref().and_then(|stop| stop.strings())
+    }
+
+    fn get_stop_token_ids(&self) -> Option<Vec<crate::types::TokenIdType>> {
+        self.stop.as_ref().and_then(|stop| stop.token_ids())
     }
 
     fn nvext(&self) -> Option<&NvExt> {
@@ -1013,6 +1047,7 @@ impl TryFrom<NvCreateResponse> for NvCreateChatCompletionRequest {
                 temperature: resp.inner.temperature,
                 top_p: resp.inner.top_p,
                 max_completion_tokens: resp.inner.max_output_tokens,
+                stop: resp.stop,
                 store: resp.inner.store,
                 parallel_tool_calls: resp.inner.parallel_tool_calls,
                 top_logprobs,
@@ -1053,6 +1088,7 @@ fn convert_top_logprobs(input: Option<u8>) -> Option<u8> {
 /// response objects reflect actual request values.
 #[derive(Clone, Debug, Default)]
 pub struct ResponseParams {
+    pub require_measured_usage: bool,
     /// Includes historical tool identities so response aliases match request conversion.
     pub tool_names: Option<ToolNameMap>,
     pub model: Option<String>,
@@ -1187,6 +1223,11 @@ pub fn chat_completion_to_response(
     let allowed_names = params.allowed_backend_names(&names);
     let nvext = nv_resp.nvext.clone();
     let chat_resp = nv_resp.inner;
+    let measured_reasoning_tokens = chat_resp
+        .usage
+        .as_ref()
+        .and_then(|u| u.completion_tokens_details.as_ref())
+        .and_then(|d| d.reasoning_tokens);
     let message_id = format!("msg_{}", Uuid::new_v4().simple());
     let response_id = format!("resp_{}", Uuid::new_v4().simple());
 
@@ -1379,6 +1420,8 @@ pub fn chat_completion_to_response(
     };
 
     Ok(NvResponse {
+        require_measured_usage: params.require_measured_usage,
+        measured_reasoning_tokens,
         inner: response,
         nvext,
         presence_penalty: params.presence_penalty.unwrap_or(0.0),
@@ -1440,6 +1483,7 @@ mod tests {
             nvext: None,
             chat_template_args: None,
             thinking_token_budget: None,
+            stop: None,
         }
     }
 
@@ -2436,6 +2480,7 @@ mod tests {
                 nvext: None,
                 chat_template_args: None,
                 thinking_token_budget: None,
+                stop: None,
             };
 
             let chat_req: NvCreateChatCompletionRequest = req.try_into().unwrap();

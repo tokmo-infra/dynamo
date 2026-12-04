@@ -184,6 +184,12 @@ pub struct NvExt {
     #[builder(default, setter(strip_option))]
     pub max_thinking_tokens: Option<u32>,
 
+    /// Require measured prompt, output and cache-read counts and an explicit
+    /// terminal reason. Intended for gateway bindings that must not bill estimates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[builder(default, setter(strip_option))]
+    pub require_measured_usage: Option<bool>,
+
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[builder(default, setter(strip_option))]
     pub cache_salt: Option<String>,
@@ -257,6 +263,7 @@ impl NvExt {
             backend_instance_id,
             token_data,
             max_thinking_tokens,
+            require_measured_usage,
             cache_salt: _,
             extra_fields,
             metadata_upload,
@@ -276,6 +283,7 @@ impl NvExt {
             || backend_instance_id.is_some()
             || token_data.is_some()
             || max_thinking_tokens.is_some()
+            || require_measured_usage.is_some()
             || extra_fields.is_some()
             || metadata_upload.is_some()
             || prefill_worker_id.is_some()

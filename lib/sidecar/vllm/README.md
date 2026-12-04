@@ -120,6 +120,14 @@ to that port to trusted consumers because KV events contain request token IDs.
 
 ## Run
 
+### Gateway bindings
+
+The shared [gateway backend contract](../../llm/GATEWAY_CONTRACT.md) describes
+opt-in measured usage on all three HTTP generation endpoints and
+`--answer-stop-sequence` for model-configured reasoning delimiters. These
+features require the matching frontend and sidecar and do not implement
+customer model aliases, default sampling policies, or Responses history.
+
 ### Native Generate compatibility
 
 The sidecar pins `vllm-proto 0.6.0`, projects typed controls into the gRPC request,

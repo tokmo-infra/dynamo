@@ -611,6 +611,11 @@ async fn anthropic_messages(
             .or_insert(serde_json::Value::Bool(false));
     }
 
+    let require_measured_usage = chat_request
+        .nvext
+        .as_ref()
+        .and_then(|ext| ext.require_measured_usage)
+        .unwrap_or(false);
     let mut request = context.map(|_req| chat_request);
 
     // Anthropic requests are converted to the same chat request contract. Keep
@@ -705,6 +710,8 @@ async fn anthropic_messages(
     })?;
 
     let ctx = engine_stream.context();
+    let engine_stream =
+        super::measured_usage::enforce(engine_stream, require_measured_usage, 1, ctx.clone());
 
     // NOTE: We intentionally do NOT apply a reasoning parser here.
     //
@@ -761,6 +768,7 @@ async fn anthropic_messages(
             }
             None => AnthropicStreamConverter::new(model_for_resp, estimated_input_tokens),
         };
+        converter.set_measured_usage(require_measured_usage);
 
         let mut http_queue_guard = Some(http_queue_guard);
         let mut engine_stream = engine_stream;
@@ -842,7 +850,10 @@ async fn anthropic_messages(
                 }
             }
 
-            if saw_error {
+            if cancelled && require_measured_usage {
+                converter.append_error_events(&mut events);
+                producer_error_signal.mark_terminal_event_emitted();
+            } else if saw_error {
                 if let Some(error) = stream_error_body {
                     converter.append_error_events_with_body(&mut events, error);
                 } else {
@@ -916,12 +927,24 @@ async fn anthropic_messages(
                     anthropic_non_streaming_aggregation_error(error)
                 })?;
 
-        let response = chat_completion_to_anthropic_response(
+        let measured_usage = if require_measured_usage {
+            chat_response
+                .inner
+                .usage
+                .as_ref()
+                .map(crate::protocols::anthropic::types::completion_usage_to_anthropic_measured)
+        } else {
+            None
+        };
+        let mut response = chat_completion_to_anthropic_response(
             chat_response,
             &model_for_resp,
             anthropic_ctx.as_ref(),
         );
 
+        if let Some(usage) = measured_usage {
+            response.usage = usage;
+        }
         inflight_guard.mark_ok();
 
         Ok(Json(response).into_response())

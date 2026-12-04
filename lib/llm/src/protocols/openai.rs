@@ -256,6 +256,7 @@ impl<T: OpenAIStopConditionsProvider> StopConditionsProvider for T {
             max_tokens,
             min_tokens,
             stop,
+            stop_after_token_ids: None,
             stop_token_ids,
             stop_token_ids_visible: None,
             stop_token_ids_hidden: None,
@@ -274,6 +275,7 @@ impl<T: OpenAIOutputOptionsProvider> OutputOptionsProvider for T {
         let return_tokens_as_token_ids = self.get_return_tokens_as_token_ids();
 
         Ok(common::OutputOptions {
+            require_terminal: None,
             logprobs,
             prompt_logprobs,
             skip_special_tokens,

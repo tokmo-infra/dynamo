@@ -562,6 +562,20 @@ pub(super) fn completion_usage_to_anthropic(usage: &CompletionUsage) -> Anthropi
     }
 }
 
+/// Called only after the gateway usage guard validates the cached subset.
+pub(crate) fn completion_usage_to_anthropic_measured(usage: &CompletionUsage) -> AnthropicUsage {
+    let cached = usage
+        .prompt_tokens_details
+        .as_ref()
+        .and_then(|d| d.cached_tokens);
+    AnthropicUsage {
+        input_tokens: usage.prompt_tokens - cached.unwrap_or(0),
+        output_tokens: usage.completion_tokens,
+        cache_read_input_tokens: cached,
+        cache_creation_input_tokens: None,
+    }
+}
+
 /// Generate an Anthropic-native `tool_use` id.
 pub(super) fn new_tool_use_id() -> String {
     format!("toolu_{}", Uuid::new_v4().simple())

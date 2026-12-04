@@ -43,6 +43,7 @@ pub struct AnthropicStreamConverter {
     // falls back to counting output deltas so that every `content_block_delta`
     // still carries a non-zero output-token estimate.
     saw_backend_usage: bool,
+    require_measured_usage: bool,
     // Tool call tracking
     tool_call_states: Vec<ToolCallState>,
     // Text that arrived after a tool call. Tool blocks stream only once their
@@ -107,6 +108,7 @@ impl AnthropicStreamConverter {
                 ..Default::default()
             },
             saw_backend_usage: false,
+            require_measured_usage: false,
             tool_call_states: Vec::new(),
             pending_text: Vec::new(),
             tool_blocks_flushed: false,
@@ -127,6 +129,13 @@ impl AnthropicStreamConverter {
         let mut converter = Self::new(model, estimated_input_tokens);
         converter.api_context = Some(context);
         converter
+    }
+
+    pub fn set_measured_usage(&mut self, enabled: bool) {
+        self.require_measured_usage = enabled;
+        if enabled {
+            self.usage = AnthropicUsage::default();
+        }
     }
 
     /// Accumulate one streamed tool-call chunk into per-index state.
@@ -369,8 +378,13 @@ impl AnthropicStreamConverter {
         // final usage chunk (`include_usage` without `continuous_usage_stats`)
         // would otherwise regress `output_tokens` on the terminal chunk.
         let running = self.usage.output_tokens;
-        self.usage = completion_usage_to_anthropic(usage);
-        self.usage.output_tokens = self.usage.output_tokens.max(running);
+        self.usage = if self.require_measured_usage {
+            super::types::completion_usage_to_anthropic_measured(usage)
+        } else {
+            let mut usage = completion_usage_to_anthropic(usage);
+            usage.output_tokens = usage.output_tokens.max(running);
+            usage
+        };
         self.saw_backend_usage = true;
     }
 
@@ -401,7 +415,17 @@ impl AnthropicStreamConverter {
         event: &AnthropicStreamEvent,
         usage: &AnthropicUsage,
     ) -> Result<Event, anyhow::Error> {
-        let value = event_json_with_usage(event, usage)?;
+        let mut value = event_json_with_usage(event, usage)?;
+        if self.require_measured_usage {
+            // The gateway waits for authoritative counts; early message_start
+            // explicitly carries unknown usage. No character or delta estimates.
+            if event_type == "message_start" && !self.saw_backend_usage {
+                value["message"]["usage"] = serde_json::Value::Null;
+            } else if event_type == "content_block_delta" && usage.cache_read_input_tokens.is_none()
+            {
+                value.as_object_mut().unwrap().remove("usage");
+            }
+        }
         Ok(Event::default()
             .event(event_type)
             .data(serde_json::to_string(&value)?))
@@ -430,7 +454,7 @@ impl AnthropicStreamConverter {
         };
 
         let event = AnthropicStreamEvent::MessageStart { message };
-        events.push(make_sse_event("message_start", &event));
+        events.push(self.serialize_event("message_start", &event));
     }
 
     /// Process a single chat completion stream chunk and return zero or more SSE events.
@@ -465,7 +489,7 @@ impl AnthropicStreamConverter {
         // This must run *before* the content_block_delta events below are
         // serialized so every token chunk carries a non-zero output-token count
         // (the acceptance requirement: usage present on 100% of token chunks).
-        if !self.saw_backend_usage {
+        if !self.saw_backend_usage && !self.require_measured_usage {
             let produced_output = chunk.inner.choices.iter().any(|choice| {
                 choice
                     .delta

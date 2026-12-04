@@ -420,6 +420,22 @@ fn vllm_extensions_preserve_native_fields() {
 }
 
 #[test]
+fn answer_stop_is_frontend_owned_without_disabling_engine_budgets_or_eos() {
+    let mut req = minimal_request();
+    req.stop_conditions.stop = Some(vec!["STOP".into()]);
+    req.stop_conditions.stop_after_token_ids = Some(vec![10, 11]);
+    req.stop_conditions.max_tokens = Some(128);
+    req.stop_conditions.stop_token_ids_hidden = Some(vec![99]);
+    let wire = build_generate_request(req, "gated".into(), DisaggregationMode::Aggregated).unwrap();
+    let stopping = wire.stopping.unwrap();
+    assert!(stopping.stop_strings.is_empty());
+    assert_eq!(stopping.max_new_tokens, 128);
+    assert_eq!(stopping.stop_token_ids, vec![99]);
+    assert!(!stopping.ignore_eos);
+    assert_eq!(wire.response.unwrap().output_text, Some(false));
+}
+
+#[test]
 fn encode_ignores_routing_rank() {
     let mut request = request();
     let routing = request.routing.as_mut().unwrap();

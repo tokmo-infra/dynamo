@@ -208,6 +208,7 @@ mod tests {
             nvext: None,
             chat_template_args: None,
             thinking_token_budget: None,
+            stop: None,
         }
     }
 
@@ -221,6 +222,7 @@ mod tests {
             nvext: None,
             chat_template_args: None,
             thinking_token_budget: None,
+            stop: None,
         }
     }
 

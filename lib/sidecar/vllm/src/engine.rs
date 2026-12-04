@@ -47,6 +47,7 @@ pub struct VllmSidecarEngine {
     /// vLLM's reasoning parser decides when Dynamo's tool grammars apply, so
     /// they exclude the reasoning phase; set by `from_discovered`.
     engine_gates_reasoning: bool,
+    answer_stop_sequence: Option<String>,
 }
 
 fn cancelled(state: &ResponseState) -> Result<LLMEngineOutput, DynamoError> {
@@ -75,6 +76,7 @@ impl VllmSidecarEngine {
             routing_image_token_id: OnceCell::new(),
             cancel: CancellationToken::new(),
             engine_gates_reasoning: false,
+            answer_stop_sequence: None,
         }
     }
 
@@ -238,6 +240,16 @@ impl VllmSidecarEngine {
             .then(|| model.rl_worker_metadata(vllm_http_url, vllm_rl_world_size))
             .transpose()?;
         let mut engine = Self::new(endpoint, model.clone(), mode, transport);
+        if args
+            .answer_stop_sequence
+            .as_ref()
+            .is_some_and(|s| s.is_empty())
+        {
+            return Err(client::invalid_argument(
+                "answer_stop_sequence must not be empty",
+            ));
+        }
+        engine.answer_stop_sequence = args.answer_stop_sequence;
         engine.engine_gates_reasoning =
             model.reports_proto_0_6() && model.reasoning_parser().is_some();
         let config = WorkerConfig {
@@ -800,6 +812,11 @@ impl LLMEngine for VllmSidecarEngine {
         let observed = DiscoveredModel::from_proto(model, server)?;
         self.model.ensure_startup_compatible(&observed)?;
         let mut engine_config = observed.engine_config(!self.mode.is_encode())?;
+        if let Some(sequence) = &self.answer_stop_sequence {
+            engine_config
+                .runtime_data
+                .insert("answer_stop_sequence".into(), json!(sequence));
+        }
         if self.engine_gates_reasoning {
             // vLLM applies the tool grammar after reasoning ends, so the
             // frontend must not include a second reasoning phase in it.

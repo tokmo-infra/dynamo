@@ -67,6 +67,7 @@ pub struct Backend {
 /// Supports n>1 (multiple choices) by maintaining per-choice decoders.
 #[allow(dead_code)]
 struct DecoderUnfoldState {
+    require_terminal: bool,
     stream: ManyOut<ExecutionOutputStream>,
     decoders: HashMap<u32, Decoder>,
     finished_choices: HashSet<u32>,
@@ -112,6 +113,7 @@ fn fill_missing_top_logprob_text(
 }
 
 struct DecoderParams {
+    require_terminal: bool,
     prompt_token_ids: Arc<Vec<TokenIdType>>,
     stop_conditions: StopConditions,
     skip_special_tokens: bool,
@@ -132,6 +134,7 @@ struct DecoderParams {
 impl DecoderParams {
     fn from_request(request: &PreprocessedRequest) -> Self {
         Self {
+            require_terminal: request.output_options.require_terminal.unwrap_or(false),
             prompt_token_ids: Arc::clone(&request.token_ids),
             stop_conditions: request.stop_conditions.clone(),
             // Default to true to match upstream framework behavior:
@@ -203,6 +206,7 @@ impl Backend {
         }
 
         Ok(DecoderUnfoldState {
+            require_terminal: params.require_terminal,
             stream,
             decoders,
             finished_choices: HashSet::new(),
@@ -569,6 +573,12 @@ impl
                 }
 
                 None => {
+                    if state.require_terminal && state.finished_choices.len() < state.decoders.len() {
+                        state.finished = true;
+                        let error = DynamoError::builder().class(ErrorClass::BackendProtocol)
+                            .message("Backend stream ended before a terminal finish reason").build();
+                        return Some((Annotated::from_err(error), state));
+                    }
                     // The engine's stream ended without ever sending a terminal
                     // `finish_reason` to some choice -- no more tokens are coming for any
                     // of them, so flush whatever each decoder still holds back as an
@@ -694,6 +704,10 @@ pub struct Decoder {
     // text sequences that if found in the response will trigger a stop condition after the
     // minimum number of tokens have been generated (included in output)
     visible_stop_sequences: Vec<String>,
+
+    // Match a possibly multi-token reasoning delimiter before enabling strings.
+    stop_after_token_ids: Vec<TokenIdType>,
+    stop_gate_prefix: Vec<TokenIdType>,
 
     // number of generated tokens
     generated_tokens: u32,
@@ -846,6 +860,8 @@ impl Decoder {
             no_stop_trim,
             hidden_stop_sequences,
             visible_stop_sequences,
+            stop_after_token_ids: stop_condition.stop_after_token_ids.unwrap_or_default(),
+            stop_gate_prefix: Vec::new(),
             min_tokens: stop_condition.min_tokens.unwrap_or(0),
             generated_tokens: 0,
             jail,
@@ -863,6 +879,20 @@ impl Decoder {
     /// In the future, this method may kick off async cpu/tokio tasks and or async cuda tasks to
     /// handle logits post-processing and/or other tasks.
     pub fn step(&mut self, token_id: TokenIdType) -> Result<StepResult> {
+        let string_stops_enabled = self.stop_after_token_ids.is_empty();
+        if !string_stops_enabled {
+            self.stop_gate_prefix.push(token_id);
+            while !self
+                .stop_after_token_ids
+                .starts_with(&self.stop_gate_prefix)
+            {
+                self.stop_gate_prefix.remove(0);
+            }
+            if self.stop_gate_prefix == self.stop_after_token_ids {
+                self.stop_after_token_ids.clear();
+                self.stop_gate_prefix.clear();
+            }
+        }
         let below_min_tokens = self.generated_tokens < self.min_tokens;
         // increment the generated tokens
         self.generated_tokens += 1;
@@ -922,7 +952,8 @@ impl Decoder {
 
         // check stop sequences - the jail will always hold at least the largest stop sequence
         // if jail_max_bytes is 0, then there are no stop sequences
-        if self.jail_max_bytes > 0
+        if string_stops_enabled
+            && self.jail_max_bytes > 0
             && let Some(token_text) = &token
         {
             // bytes at the tail of `jail` withheld by a previous step because they could
@@ -1986,6 +2017,28 @@ mod tests {
         assert!(
             !overpolled.load(std::sync::atomic::Ordering::SeqCst),
             "backend must not poll the underlying stream again after it yields None"
+        );
+    }
+
+    #[tokio::test]
+    async fn measured_usage_rejects_bare_eof_instead_of_synthesizing_stop() {
+        let tokenizer: Arc<dyn traits::Tokenizer> = Arc::new(JailingTokenizer);
+        let backend = Backend::from_tokenizer(Tokenizer::from(tokenizer));
+        let mut request = jailing_request(2);
+        request.output_options.require_terminal = Some(true);
+        let engine: ServerStreamingEngine<PreprocessedRequest, Annotated<LLMEngineOutput>> =
+            Arc::new(BareEofMultiChoiceEngine {
+                overpolled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            });
+        let stream = Operator::generate(backend.as_ref(), SingleIn::new(request), engine)
+            .await
+            .unwrap();
+        let outputs: Vec<_> = stream.collect().await;
+        assert!(outputs.last().unwrap().error.is_some());
+        assert!(
+            outputs
+                .iter()
+                .all(|o| o.data.as_ref().is_none_or(|d| d.finish_reason.is_none()))
         );
     }
 

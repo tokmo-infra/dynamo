@@ -478,6 +478,66 @@ fn decode_reports_prefill_cached_tokens_instead_of_transferred_kv() {
 }
 
 #[test]
+fn answer_stop_partial_chunks_keep_actual_usage_before_frontend_cancellation() {
+    for cached in [None, Some(0), Some(2)] {
+        let mut request = minimal_request();
+        request.output_options.require_terminal = Some(true);
+        request.stop_conditions.stop = Some(vec!["STOP".into()]);
+        request.stop_conditions.stop_after_token_ids = Some(vec![9]);
+        request.prefill_result = Some(PrefillResult {
+            prompt_tokens_details: cached.map(|n| PromptTokensDetails {
+                cached_tokens: Some(n),
+                ..Default::default()
+            }),
+            ..decode_request().prefill_result.unwrap()
+        });
+        let mut state = ResponseState::new(&request, DisaggregationMode::Decode);
+        let chunk = state
+            .convert(sequence_response(false, false, None))
+            .unwrap()
+            .unwrap();
+        assert!(chunk.text.is_none(), "frontend must decode gated stops");
+        let usage = chunk.completion_usage.unwrap();
+        assert_eq!(usage.completion_tokens, 1);
+        assert_eq!(usage.prompt_tokens, 3);
+        assert_eq!(
+            usage.prompt_tokens_details.and_then(|d| d.cached_tokens),
+            cached
+        );
+    }
+}
+
+#[test]
+fn measured_usage_does_not_count_unexpanded_media_placeholders() {
+    let mut request = epd_image_request();
+    request.output_options.logprobs = None;
+    request.output_options.prompt_logprobs = None;
+    request.output_options.require_terminal = Some(true);
+    let mut state = ResponseState::new(&request, DisaggregationMode::Aggregated);
+    let chunk = state
+        .convert(sequence_response(false, false, None))
+        .unwrap()
+        .unwrap();
+    assert!(chunk.completion_usage.is_none());
+    assert!(
+        state
+            .completion_usage(1, Some(0))
+            .unwrap_err()
+            .to_string()
+            .contains("measured multimodal prompt")
+    );
+    state
+        .consume_prompt_info(pb::PromptInfo {
+            num_prompt_tokens: 100,
+            ..Default::default()
+        })
+        .unwrap();
+    let usage = state.completion_usage(1, Some(0)).unwrap();
+    assert_eq!(usage.prompt_tokens, 100);
+    assert_eq!(usage.total_tokens, 101);
+}
+
+#[test]
 fn invalid_cached_usage_is_rejected_instead_of_clamped() {
     for mode in [DisaggregationMode::Aggregated, DisaggregationMode::Decode] {
         let mut request = minimal_request();

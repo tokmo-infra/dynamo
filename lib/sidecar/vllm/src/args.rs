@@ -31,4 +31,9 @@ pub(crate) struct Args {
     /// The value includes tensor, pipeline, prefill-context, and data parallelism.
     #[arg(long, env = "DYN_VLLM_RL_WORLD_SIZE")]
     pub vllm_rl_world_size: Option<NonZeroU32>,
+
+    /// Match user stop strings only after this reasoning delimiter when the
+    /// rendered prompt starts in reasoning mode. Requires the matching frontend.
+    #[arg(long)]
+    pub answer_stop_sequence: Option<String>,
 }

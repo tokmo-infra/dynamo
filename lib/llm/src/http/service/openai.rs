@@ -3593,6 +3593,16 @@ async fn chat_completions(
 
     let annotations = request.annotations();
 
+    let require_measured_usage = request
+        .nvext
+        .as_ref()
+        .and_then(|ext| ext.require_measured_usage)
+        .unwrap_or(false);
+    let measured_choices = u32::from(request.inner.n.unwrap_or(1));
+    if require_measured_usage {
+        delta_common::force_include_usage(&mut request.inner.stream_options);
+    }
+
     // issue the generate call on the engine
     let stream = engine.generate(request).await.map_err(|e| {
         if super::metrics::request_was_rejected(e.as_ref()) {
@@ -3607,6 +3617,12 @@ async fn chat_completions(
 
     // capture the context to cancel the stream if the client disconnects
     let ctx = stream.context();
+    let stream = super::measured_usage::enforce(
+        stream,
+        require_measured_usage,
+        measured_choices,
+        ctx.clone(),
+    );
 
     // prepare any requested annotations
     let annotations = annotations.map_or(Vec::new(), |annotations| {
@@ -4179,7 +4195,13 @@ async fn responses(
 
     // Extract request parameters before into_parts() consumes the request.
     // These are echoed back in the Response object per the OpenAI spec.
+    let require_measured_usage = request
+        .nvext
+        .as_ref()
+        .and_then(|ext| ext.require_measured_usage)
+        .unwrap_or(false);
     let response_params = ResponseParams {
+        require_measured_usage,
         tool_names: Some(crate::protocols::openai::responses::ToolNameMap::new(
             request.inner.tools.as_deref().unwrap_or_default(),
             Some(&request.inner.input),
@@ -4330,6 +4352,8 @@ async fn responses(
 
     // Capture the context to cancel the stream if the client disconnects
     let ctx = engine_stream.context();
+    let engine_stream =
+        super::measured_usage::enforce(engine_stream, require_measured_usage, 1, ctx.clone());
 
     if streaming {
         // Inspect the first non-annotation event for a synchronous backend
@@ -6449,6 +6473,7 @@ mod tests {
             nvext: None,
             chat_template_args: None,
             thinking_token_budget: None,
+            stop: None,
         }
     }
 

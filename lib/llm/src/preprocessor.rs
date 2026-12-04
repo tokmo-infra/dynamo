@@ -3047,6 +3047,25 @@ impl OpenAIPreprocessor {
         }
 
         let mut preprocessed = builder.build()?;
+        if (prompt_injected_reasoning.legacy || prompt_injected_reasoning.unified)
+            && preprocessed
+                .stop_conditions
+                .stop
+                .as_ref()
+                .is_some_and(|s| !s.is_empty())
+            && let Some(sequence) = self.runtime_config.runtime_data.get("answer_stop_sequence")
+        {
+            let sequence = sequence
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .context("answer_stop_sequence must be a nonempty string")?;
+            let ids = self.tokenize(sequence)?.token_ids().to_vec();
+            anyhow::ensure!(
+                !ids.is_empty(),
+                "answer_stop_sequence must encode to tokens"
+            );
+            preprocessed.stop_conditions.stop_after_token_ids = Some(ids);
+        }
         if let Some(reasoning_ended) = Self::prompt_injected_reasoning_ended_arg(
             self.runtime_config.reasoning_parser.as_deref(),
             formatted_prompt.as_ref().map(RenderedPrompt::as_str),
@@ -3195,6 +3214,8 @@ impl OpenAIPreprocessor {
         // for parsers that need special tokens preserved, unless the caller
         // has explicitly set `skip_special_tokens`.
         let mut output_options = request.extract_output_options()?;
+        output_options.require_terminal =
+            request.nvext().and_then(|ext| ext.require_measured_usage);
         if output_options.skip_special_tokens.is_none() && self.parser_requires_special_tokens {
             output_options.skip_special_tokens = Some(false);
         } else if Self::special_tokens_will_be_stripped(
@@ -8555,6 +8576,73 @@ mod extra_args_media_copy_tests {
         request.common.continue_final_message = Some(false);
         let ordinary = preprocessor.apply_template(&request).unwrap().unwrap();
         assert_eq!(ordinary.as_str().matches("<｜deepseek_image｜>").count(), 2);
+    }
+
+    #[tokio::test]
+    async fn answer_stop_gate_follows_rendered_reasoning_and_worker_configuration() {
+        use dynamo_renderer::deepseek::v41::DeepSeekV41Formatter;
+        struct GateTokenizer;
+        impl crate::tokenizers::traits::Encoder for GateTokenizer {
+            fn encode(&self, text: &str) -> Result<Encoding> {
+                Ok(Encoding::Sp(if text == "</think>" {
+                    vec![100, 101]
+                } else {
+                    vec![1, 2, 3]
+                }))
+            }
+            fn encode_batch(&self, texts: &[&str]) -> Result<Vec<Encoding>> {
+                texts.iter().map(|text| self.encode(text)).collect()
+            }
+        }
+        impl crate::tokenizers::traits::Decoder for GateTokenizer {
+            fn decode(
+                &self,
+                _: &[u32],
+                _: bool,
+            ) -> Result<crate::tokenizers::traits::DecodeResult> {
+                Ok(String::new().into())
+            }
+        }
+        impl crate::tokenizers::traits::Tokenizer for GateTokenizer {}
+        for (configured, thinking, stop) in [
+            (true, true, true),
+            (false, true, true),
+            (true, false, true),
+            (true, true, false),
+        ] {
+            let mut preprocessor = test_preprocessor();
+            preprocessor.formatter = Arc::new(DeepSeekV41Formatter);
+            preprocessor.tokenizer = Arc::new(GateTokenizer);
+            preprocessor.runtime_config.reasoning_parser = Some("deepseek_v41".into());
+            if configured {
+                preprocessor
+                    .runtime_config
+                    .runtime_data
+                    .insert("answer_stop_sequence".into(), serde_json::json!("</think>"));
+            }
+            let request: NvCreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
+                "model":"arbitrary-served-model", "messages":[{"role":"user","content":"hi"}],
+                "chat_template_kwargs":{"thinking":thinking},
+                "stop": if stop { serde_json::json!(["STOP"]) } else { serde_json::Value::Null },
+                "nvext":{"require_measured_usage":true}
+            })).unwrap();
+            let (processed, _, _) = preprocessor
+                .preprocess_request(&request, None)
+                .await
+                .unwrap();
+            assert_eq!(processed.output_options.require_terminal, Some(true));
+            let expected = (configured && thinking && stop).then(|| {
+                preprocessor
+                    .tokenize("</think>")
+                    .unwrap()
+                    .token_ids()
+                    .to_vec()
+            });
+            assert_eq!(processed.stop_conditions.stop_after_token_ids, expected);
+            let wire = serde_json::to_value(&processed).unwrap();
+            let restored: PreprocessedRequest = serde_json::from_value(wire).unwrap();
+            assert_eq!(restored.stop_conditions.stop_after_token_ids, expected);
+        }
     }
 
     #[tokio::test]

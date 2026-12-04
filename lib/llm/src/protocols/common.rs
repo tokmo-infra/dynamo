@@ -350,6 +350,13 @@ pub struct StopConditions {
     /// The returned output will not contain the stop strings.
     pub stop: Option<Vec<String>>,
 
+    /// Frontend-owned gate for user stop strings. Model execution metadata
+    /// selects the reasoning delimiter; EOS and output budgets remain active.
+    /// Omitted on the normal N-2 wire, and sent only to workers advertising
+    /// `answer_stop_sequence` support.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_after_token_ids: Option<Vec<TokenIdType>>,
+
     /// List of tokens that stop the generation when they are
     /// generated. The returned output will NOT contain the stop tokens.
     pub stop_token_ids: Option<Vec<TokenIdType>>,
@@ -659,6 +666,9 @@ impl SamplingOptions {
 /// Collection of options that control what information the inference engine returns in the response.
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct OutputOptions {
+    /// Do not synthesize a successful terminal choice from a bare engine EOF.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require_terminal: Option<bool>,
     /// Preserve matched stop strings and stop/EOS token text during decoding.
     /// Omitted by older frontends; stop-token visibility is frontend-owned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
