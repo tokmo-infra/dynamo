@@ -7,7 +7,7 @@
 //! chat completions, processed by the existing engine, and responses/streams
 //! are converted back to Anthropic format.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -43,7 +43,9 @@ use super::{
     service_v2::{self, BackendErrorCheck},
 };
 use crate::engines::ValidateRequest;
-use crate::protocols::anthropic::stream_converter::AnthropicStreamConverter;
+use crate::protocols::anthropic::stream_converter::{
+    AnthropicStreamConverter, HIDDEN_TOOL_FALLBACK_TEXT,
+};
 use crate::protocols::anthropic::types::{
     AnthropicContentBlock, AnthropicCountTokensRequest, AnthropicCountTokensResponse,
     AnthropicCreateMessageRequest, AnthropicErrorBody, AnthropicErrorResponse, AnthropicMessage,
@@ -356,11 +358,9 @@ struct AnthropicToolDefinition {
     tool: AnthropicTool,
 }
 
-fn resolve_anthropic_tools(
-    definitions: Option<Vec<AnthropicToolDefinition>>,
-    request: &mut AnthropicCreateMessageRequest,
-) -> Result<HashSet<String>, AnthropicRequestValidationError> {
-    let tools = definitions.as_deref().unwrap_or_default();
+fn validate_anthropic_tools(
+    tools: &[AnthropicToolDefinition],
+) -> Result<(), AnthropicRequestValidationError> {
     let has_deferred_tools = tools.iter().any(|definition| definition.defer_loading);
     let mut names = HashSet::new();
     for (tool_index, definition) in tools.iter().enumerate() {
@@ -389,7 +389,7 @@ fn resolve_anthropic_tools(
                 "tools[{tool_index}].cache_control: cannot be set on a deferred tool"
             )));
         }
-        if !names.insert(tool.name.as_str()) && has_deferred_tools {
+        if has_deferred_tools && !names.insert(tool.name.as_str()) {
             return Err(AnthropicRequestValidationError::InvalidArgument(format!(
                 "tools[{tool_index}].name: tool names must be unique when using defer_loading"
             )));
@@ -401,29 +401,65 @@ fn resolve_anthropic_tools(
         ));
     }
 
-    // Client-side search returns tool references in user tool_result content.
-    // Match against this request's definitions; promote only the referenced
-    // tools. Chat's tool-result format cannot carry a native reference block.
+    Ok(())
+}
+
+fn resolve_hidden_tools(
+    tools: &[AnthropicToolDefinition],
+    messages: &mut [AnthropicMessage],
+) -> Result<HashSet<String>, AnthropicRequestValidationError> {
+    let names: HashSet<_> = tools.iter().map(|d| d.tool.name.as_str()).collect();
     let mut referenced = HashSet::new();
-    for message in &mut request.messages {
-        let (AnthropicRole::User, AnthropicMessageContent::Blocks { content }) =
-            (&message.role, &mut message.content)
-        else {
+    let mut replacements = Vec::new();
+    let mut seen_call_ids = HashSet::new();
+    let mut pending_call_ids = HashSet::new();
+    for message in messages {
+        let assistant = message.role == AnthropicRole::Assistant;
+        if assistant {
+            pending_call_ids.clear();
+        }
+        let AnthropicMessageContent::Blocks { content } = &mut message.content else {
+            pending_call_ids.clear();
             continue;
         };
+        // Only the leading results in the very next user message can answer
+        // these calls. Consume a pairing even for a plain or failed result.
+        let mut leading_results = message.role == AnthropicRole::User;
         for block in content {
-            let AnthropicContentBlock::ToolResult {
-                content: Some(ToolResultContent::Blocks(parts)),
-                is_error,
-                ..
-            } = block
-            else {
+            let (tool_use_id, content, is_error) = match block {
+                AnthropicContentBlock::ToolUse { id, .. } if assistant => {
+                    let id = id.as_str();
+                    if !id.is_empty() && seen_call_ids.insert(id) {
+                        pending_call_ids.insert(id);
+                    } else {
+                        pending_call_ids.remove(id);
+                    }
+                    continue;
+                }
+                AnthropicContentBlock::ToolResult {
+                    tool_use_id,
+                    content,
+                    is_error,
+                    ..
+                } => (tool_use_id, content, is_error),
+                _ => {
+                    leading_results = false;
+                    continue;
+                }
+            };
+            let paired = leading_results && pending_call_ids.remove(tool_use_id.as_str());
+            let Some(ToolResultContent::Blocks(parts)) = content else {
                 continue;
             };
             for part in parts {
                 if let ToolResultContentBlock::Other(reference) = part
                     && reference["type"] == "tool_reference"
                 {
+                    if !paired {
+                        return Err(AnthropicRequestValidationError::InvalidArgument(
+                            "tool_reference: tool_result must match an unconsumed tool_use in the preceding assistant message".into(),
+                        ));
+                    }
                     if *is_error == Some(true) {
                         return Err(AnthropicRequestValidationError::InvalidArgument(
                             "tool_result: an error result cannot load tool references".into(),
@@ -443,19 +479,48 @@ fn resolve_anthropic_tools(
                         ))
                     })?;
                     referenced.insert(*name);
-                    *part = ToolResultContentBlock::Text {
-                        text: format!("Available tool: {name}\n"),
-                    };
+                    replacements.push((part, *name));
                 }
             }
         }
+        if !assistant {
+            pending_call_ids.clear();
+        }
     }
-
-    let hidden: HashSet<_> = tools
+    // Chat cannot carry reference blocks. Apply rewrites only after validation
+    // succeeds so Count Tokens can fall back to estimating the original input.
+    for (part, name) in replacements {
+        *part = ToolResultContentBlock::Text {
+            text: format!("Available tool: {name}\n"),
+        };
+    }
+    Ok(tools
         .iter()
         .filter(|d| d.defer_loading && !referenced.contains(d.tool.name.as_str()))
         .map(|d| d.tool.name.clone())
-        .collect();
+        .collect())
+}
+
+fn visible_anthropic_tools(
+    definitions: Option<Vec<AnthropicToolDefinition>>,
+    hidden: &HashSet<String>,
+) -> Option<Vec<AnthropicTool>> {
+    definitions.map(|definitions| {
+        definitions
+            .into_iter()
+            .filter(|d| !hidden.contains(&d.tool.name))
+            .map(|d| d.tool)
+            .collect()
+    })
+}
+
+fn resolve_anthropic_tools(
+    definitions: Option<Vec<AnthropicToolDefinition>>,
+    request: &mut AnthropicCreateMessageRequest,
+) -> Result<HashSet<String>, AnthropicRequestValidationError> {
+    let tools = definitions.as_deref().unwrap_or_default();
+    validate_anthropic_tools(tools)?;
+    let hidden = resolve_hidden_tools(tools, &mut request.messages)?;
     if let Some(AnthropicToolChoice::Named(choice)) = &request.tool_choice
         && hidden.contains(&choice.name)
     {
@@ -466,13 +531,7 @@ fn resolve_anthropic_tools(
     }
     // UnifiedRequest derives cache breakpoints and the canonical chat tools
     // from this list, so hidden definitions never reach the template or parser.
-    request.tools = definitions.map(|definitions| {
-        definitions
-            .into_iter()
-            .filter(|d| !hidden.contains(&d.tool.name))
-            .map(|d| d.tool)
-            .collect()
-    });
+    request.tools = visible_anthropic_tools(definitions, &hidden);
     Ok(hidden)
 }
 
@@ -744,8 +803,7 @@ async fn anthropic_messages(
                 .into_marked_response(&mut inflight_guard)
         })?;
 
-    // Same backstop as the chat handler, so the two aggregation entry points
-    // cannot drift. See `wants_reasoning_as_content_when_empty`.
+    // Same reasoning backstop as the chat handler. See `wants_reasoning_as_content_when_empty`.
     let move_reasoning_to_content_when_empty =
         crate::preprocessor::OpenAIPreprocessor::wants_reasoning_as_content_when_empty(
             request.chat_template_args.as_ref(),
@@ -1032,8 +1090,12 @@ async fn anthropic_messages(
             );
         });
 
+        // The Chat aggregator's cap runs before Anthropic can discard hidden
+        // or non-executable calls. Apply the limit to the projected blocks here.
+        let disable_parallel = parsing_options.parallel_tool_calls == Some(false);
+        let aggregate_options = parsing_options.with_parallel_tool_calls(None);
         let chat_response =
-            NvCreateChatCompletionResponse::from_annotated_stream(stream, parsing_options.clone())
+            NvCreateChatCompletionResponse::from_annotated_stream(stream, aggregate_options)
                 .await
                 .map_err(|error| {
                     let error_type = if super::metrics::request_was_cancelled(&error) {
@@ -1060,20 +1122,25 @@ async fn anthropic_messages(
             anthropic_ctx.as_ref(),
         );
 
-        if !hidden_tools.is_empty() {
-            // A model may still generate a deferred name even though its schema
-            // was withheld. Do not ask the client to execute that tool.
-            response.content.retain(|block| {
-                !matches!(block, AnthropicResponseContentBlock::ToolUse { name, .. } if hidden_tools.contains(name))
-            });
-            if response.stop_reason == Some(AnthropicStopReason::ToolUse)
-                && !response
-                    .content
-                    .iter()
-                    .any(|block| matches!(block, AnthropicResponseContentBlock::ToolUse { .. }))
-            {
-                response.stop_reason = Some(AnthropicStopReason::EndTurn);
+        let mut emitted_tool = false;
+        response.content.retain(|block| {
+            let AnthropicResponseContentBlock::ToolUse { name, .. } = block else {
+                return true;
+            };
+            if hidden_tools.contains(name) || (disable_parallel && emitted_tool) {
+                return false;
             }
+            emitted_tool = true;
+            true
+        });
+        if response.stop_reason == Some(AnthropicStopReason::ToolUse) && !emitted_tool {
+            response.stop_reason = Some(AnthropicStopReason::EndTurn);
+        }
+        if response.content.is_empty() {
+            response.content.push(AnthropicResponseContentBlock::Text {
+                text: HIDDEN_TOOL_FALLBACK_TEXT.into(),
+                citations: None,
+            });
         }
         if let Some(usage) = measured_usage {
             response.usage = usage;
@@ -1088,17 +1155,61 @@ async fn anthropic_messages(
 // Count tokens
 // ---------------------------------------------------------------------------
 
+#[derive(Deserialize)]
+struct AnthropicCountTokensBody {
+    tools: Option<Vec<AnthropicCountTokensTool>>,
+    #[serde(flatten)]
+    request: AnthropicCountTokensRequest,
+}
+
+#[derive(Deserialize)]
+struct AnthropicCountTokensTool {
+    #[serde(flatten)]
+    tool: AnthropicTool,
+    // Keep accepting extra tool fields with arbitrary values, as this endpoint
+    // did before it consulted defer_loading.
+    #[serde(flatten)]
+    extra: HashMap<String, serde_json::Value>,
+}
+
 /// Handler for POST /v1/messages/count_tokens.
 /// Returns an estimated input token count using a len/3 heuristic.
 async fn handler_count_tokens(
     State((state, _template)): State<(Arc<service_v2::State>, Option<RequestTemplate>)>,
-    Json(mut request): Json<AnthropicCountTokensRequest>,
+    Json(AnthropicCountTokensBody { mut request, tools }): Json<AnthropicCountTokensBody>,
 ) -> Result<Response, Response> {
     if let Err(error) = validate_anthropic_messages(&request.messages) {
         return Err(AnthropicHandlerError::from_request_validation(error).into_response());
     }
-    // Count Tokens does not convert or execute tools, so keep tool definitions
-    // permissive here. TODO: Add validation when Anthropic server tools are supported.
+    // Use the same projection for supported deferred-tool requests. If the
+    // request does not qualify, estimate it as before instead of rejecting it.
+    if let Some(tools) = tools {
+        let valid_flags = tools.iter().all(|d| {
+            d.extra
+                .get("defer_loading")
+                .is_none_or(serde_json::Value::is_boolean)
+        });
+        let definitions: Vec<_> = tools
+            .into_iter()
+            .map(|d| AnthropicToolDefinition {
+                defer_loading: d
+                    .extra
+                    .get("defer_loading")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true),
+                tool: d.tool,
+            })
+            .collect();
+        let hidden = if valid_flags
+            && definitions.iter().any(|d| d.defer_loading)
+            && validate_anthropic_tools(&definitions).is_ok()
+        {
+            resolve_hidden_tools(&definitions, &mut request.messages).unwrap_or_default()
+        } else {
+            HashSet::new()
+        };
+        request.tools = visible_anthropic_tools(Some(definitions), &hidden);
+    }
     if state.strip_anthropic_preamble_enabled() {
         strip_billing_preamble(&mut request.system);
     }

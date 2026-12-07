@@ -59,6 +59,18 @@ async fn post_messages(svc: &HarnessService, body: &Value) -> reqwest::Response 
         .expect("POST /v1/messages failed")
 }
 
+async fn count_tokens(svc: &HarnessService, body: &Value) -> Value {
+    let response = svc
+        .client
+        .post(format!("{}/v1/messages/count_tokens", svc.base_url))
+        .json(body)
+        .send()
+        .await
+        .expect("POST /v1/messages/count_tokens failed");
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    response.json().await.unwrap()
+}
+
 fn tool(name: &str) -> Value {
     json!({
         "name": name,
@@ -291,9 +303,18 @@ async fn ds41_033_to_036_parallel_tool_blocks_close_in_order() {
 #[serial]
 async fn ds41_037_deferred_tools_are_hidden_until_referenced() {
     temp_env::async_with_vars(ENV, async {
-        let scripted = replay_chunks([json!({"tool_calls": [tool_call(0, "get_weather",
-            r#"{"city":"深圳"}"#)]})], "tool_calls");
-        let svc = HarnessService::start([scripted.clone(), scripted.clone(), scripted.clone(), scripted]).await;
+        let scripted = replay_chunks(
+            [json!({"tool_calls": [tool_call(0, "get_weather",
+            r#"{"city":"深圳"}"#)]})],
+            "tool_calls",
+        );
+        let svc = HarnessService::start([
+            scripted.clone(),
+            scripted.clone(),
+            scripted.clone(),
+            scripted,
+        ])
+        .await;
         let mut weather = tool("get_weather");
         weather["defer_loading"] = Value::Bool(true);
         let mut other = tool("get_time");
@@ -303,15 +324,27 @@ async fn ds41_037_deferred_tools_are_hidden_until_referenced() {
         let initial = json!([{"role":"user", "content":"深圳今天天气怎么样？"}]);
         let discovered = json!([
             initial[0].clone(),
-            {"role":"assistant", "content":[{"type":"tool_use", "id":"toolu_ping", "name":"ping", "input":{"path":"/"}}]},
-            {"role":"user", "content":[{"type":"tool_result", "tool_use_id":"toolu_ping", "content":[
-                {"type":"tool_reference", "tool_name":"get_weather"}
-            ]}]}
+            {"role":"assistant", "content":[
+                {"type":"tool_use", "id":"toolu_search", "name":"ping", "input":{"path":"/search"}},
+                {"type":"tool_use", "id":"toolu_ping", "name":"ping", "input":{"path":"/"}}
+            ]},
+            {"role":"user", "content":[
+                {"type":"tool_result", "tool_use_id":"toolu_ping", "content":"pong"},
+                {"type":"tool_result", "tool_use_id":"toolu_search", "content":[
+                    {"type":"tool_reference", "tool_name":"get_weather"}
+                ]}
+            ]},
+            {"role":"assistant", "content":"Tool found."},
+            {"role":"user", "content":"Now check the weather."}
         ]);
         for stream in [false, true] {
             for (messages, visible) in [(&initial, false), (&discovered, true)] {
-                let response = post_messages(&svc, &json!({"model": MODEL, "max_tokens": 512,
-                    "stream": stream, "messages": messages, "tools": [ping, weather, other]})).await;
+                let response = post_messages(
+                    &svc,
+                    &json!({"model": MODEL, "max_tokens": 512,
+                    "stream": stream, "messages": messages, "tools": [ping, weather, other]}),
+                )
+                .await;
                 let status = response.status();
                 let text = response.text().await.unwrap();
                 assert_eq!(status, reqwest::StatusCode::OK, "{text}");
@@ -319,30 +352,60 @@ async fn ds41_037_deferred_tools_are_hidden_until_referenced() {
                 let blocks = if stream {
                     let events = parse_json_sse(&text).await.unwrap();
                     assert_message_lifecycle(&events, reason);
-                    events.into_iter().filter(|e| e.event == "content_block_start")
-                        .map(|e| e.data["content_block"].clone()).collect::<Vec<_>>()
+                    events
+                        .into_iter()
+                        .filter(|e| e.event == "content_block_start")
+                        .map(|e| e.data["content_block"].clone())
+                        .collect::<Vec<_>>()
                 } else {
                     let body: Value = serde_json::from_str(&text).unwrap();
                     assert_eq!(body["stop_reason"], reason);
                     body["content"].as_array().unwrap().clone()
                 };
-                let names: Vec<_> = blocks.iter().filter(|b| b["type"] == "tool_use")
-                    .map(|b| b["name"].as_str().unwrap()).collect();
+                let names: Vec<_> = blocks
+                    .iter()
+                    .filter(|b| b["type"] == "tool_use")
+                    .map(|b| b["name"].as_str().unwrap())
+                    .collect();
                 assert_eq!(names, if visible { vec!["get_weather"] } else { vec![] });
                 let requests = svc.engine.take_requests().await;
                 assert_eq!(requests.len(), 1);
-                let passed_names: Vec<_> = requests[0].inner.tools.as_deref().unwrap().iter()
-                    .map(|t| t.function.name.as_str()).collect();
-                assert_eq!(passed_names, if visible { vec!["ping", "get_weather"] } else { vec!["ping"] });
+                let passed_names: Vec<_> = requests[0]
+                    .inner
+                    .tools
+                    .as_deref()
+                    .unwrap()
+                    .iter()
+                    .map(|t| t.function.name.as_str())
+                    .collect();
+                assert_eq!(
+                    passed_names,
+                    if visible {
+                        vec!["ping", "get_weather"]
+                    } else {
+                        vec!["ping"]
+                    }
+                );
+                if visible {
+                    assert!(matches!(
+                        &requests[0].inner.messages[3],
+                        ChatCompletionRequestMessage::Tool(result)
+                            if result.tool_call_id == "toolu_search"
+                                && matches!(&result.content,
+                                    ChatCompletionRequestToolMessageContent::Text(text)
+                                        if text.contains("Available tool: get_weather"))
+                    ));
+                }
             }
         }
         svc.shutdown().await;
-    }).await;
+    })
+    .await;
 }
 
 #[tokio::test]
 #[serial]
-async fn deferred_tool_validation_rejects_forced_hidden_and_unknown_references() {
+async fn deferred_tool_validation_rejects_unpaired_consumed_and_unknown_references() {
     temp_env::async_with_vars(ENV, async {
         let svc = HarnessService::start([]).await;
         let mut hidden = tool("hidden");
@@ -351,13 +414,50 @@ async fn deferred_tool_validation_rejects_forced_hidden_and_unknown_references()
             "messages": [{"role":"user", "content":"ping"}]});
         let mut forced = body.clone();
         forced["tool_choice"] = json!({"type":"tool", "name":"hidden"});
-        let mut unknown = body.clone();
-        unknown["messages"][0]["content"] = json!([{"type":"tool_result", "tool_use_id":"toolu_search",
-            "content":[{"type":"tool_reference", "tool_name":"missing"}]}]);
-        let mut malformed = body;
+        let user = &body["messages"][0];
+        let assistant = json!({"role":"assistant", "content":[
+            {"type":"tool_use", "id":"toolu_search", "name":"ping", "input":{}}
+        ]});
+        let reference = |id: &str, name: &str| json!({"type":"tool_result", "tool_use_id":id,
+            "content":[{"type":"tool_reference", "tool_name":name}]});
+        let result = |blocks: Vec<Value>| json!({"role":"user", "content":blocks});
+        let with_history = |messages: Value| {
+            let mut request = body.clone();
+            request["messages"] = messages;
+            request
+        };
+        let valid_result = result(vec![reference("toolu_search", "hidden")]);
+        let unknown = with_history(json!([user, assistant,
+            result(vec![reference("toolu_search", "missing")])]));
+        let orphan = with_history(json!([valid_result, assistant]));
+        let wrong_id = with_history(json!([user, assistant,
+            result(vec![reference("toolu_other", "hidden")])]));
+        let stale = with_history(json!([user, assistant, user, valid_result]));
+        let after_text = with_history(json!([user, assistant, result(vec![
+            json!({"type":"text", "text":"first"}), reference("toolu_search", "hidden")
+        ])]));
+        let duplicate = with_history(json!([user, assistant, result(vec![
+            json!({"type":"tool_result", "tool_use_id":"toolu_search", "content":"already answered"}),
+            reference("toolu_search", "hidden")
+        ])]));
+        let reused_id = with_history(json!([user, assistant, valid_result, assistant, valid_result]));
+        let mut failed_result = reference("toolu_search", "hidden");
+        failed_result["is_error"] = json!(true);
+        let failed = with_history(json!([user, assistant, result(vec![failed_result])]));
+        let mut malformed = body.clone();
         malformed["tools"][1]["defer_loading"] = json!("true");
-        for (request, expected) in [(forced, "is not available"), (unknown, "not defined in tools"),
-            (malformed, "defer_loading")] {
+        for (request, expected) in [
+            (forced, "is not available"),
+            (unknown, "not defined in tools"),
+            (orphan, "unconsumed tool_use"),
+            (wrong_id, "unconsumed tool_use"),
+            (stale, "unconsumed tool_use"),
+            (after_text, "unconsumed tool_use"),
+            (duplicate, "unconsumed tool_use"),
+            (reused_id, "unconsumed tool_use"),
+            (failed, "an error result cannot load"),
+            (malformed, "defer_loading"),
+        ] {
             let response = post_messages(&svc, &request).await;
             assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
             let error: Value = response.json().await.unwrap();
@@ -365,6 +465,144 @@ async fn deferred_tool_validation_rejects_forced_hidden_and_unknown_references()
             assert!(error["error"]["message"].as_str().unwrap().contains(expected), "{error}");
         }
         assert!(svc.engine.take_requests().await.is_empty());
+        svc.shutdown().await;
+    }).await;
+}
+
+#[tokio::test]
+#[serial]
+async fn hidden_calls_do_not_take_the_visible_tool_slot() {
+    temp_env::async_with_vars(ENV, async {
+        let script = replay_chunks(
+            [
+                json!({"tool_calls": [tool_call(0, "hidden", r#"{"path":"/private"}"#)]}),
+                json!({"tool_calls": [tool_call(1, "ping", r#"{"path":"/a"}"#)]}),
+                json!({"tool_calls": [tool_call(2, "ping", r#"{"path":"/b"}"#)]}),
+            ],
+            "tool_calls",
+        );
+        let svc =
+            HarnessService::start([script.clone(), script.clone(), script.clone(), script]).await;
+        let mut hidden = tool("hidden");
+        hidden["defer_loading"] = json!(true);
+        for stream in [false, true] {
+            for disable_parallel in [false, true] {
+                let response = post_messages(&svc, &json!({
+                    "model": MODEL, "max_tokens": 128, "stream": stream,
+                    "tool_choice": {"type":"auto", "disable_parallel_tool_use": disable_parallel},
+                    "tools": [tool("ping"), hidden],
+                    "messages": [{"role":"user", "content":"Ping /a and /b."}]
+                })).await;
+                assert_eq!(response.status(), reqwest::StatusCode::OK);
+                let mut blocks = response_blocks(response, stream, "tool_use").await;
+                for block in &mut blocks {
+                    let id = block.as_object_mut().unwrap().remove("id").unwrap();
+                    assert!(id.as_str().unwrap().starts_with("toolu_"));
+                }
+                let first = json!({"type":"tool_use", "name":"ping", "input":{"path":"/a"}});
+                let second = json!({"type":"tool_use", "name":"ping", "input":{"path":"/b"}});
+                let expected = if disable_parallel {
+                    vec![first]
+                } else {
+                    vec![first, second]
+                };
+                assert_eq!(
+                    blocks, expected,
+                    "stream={stream}, disable_parallel={disable_parallel}"
+                );
+            }
+        }
+        let requests = svc.engine.take_requests().await;
+        assert_eq!(requests.len(), 4);
+        for (request, parallel) in requests.iter().zip([true, false, true, false]) {
+            assert_eq!(request.inner.parallel_tool_calls, Some(parallel));
+        }
+        svc.shutdown().await;
+    })
+    .await;
+}
+
+async fn response_blocks(response: reqwest::Response, stream: bool, reason: &str) -> Vec<Value> {
+    if !stream {
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["stop_reason"], reason);
+        return body["content"].as_array().unwrap().clone();
+    }
+    let events = parse_json_sse(&response.text().await.unwrap())
+        .await
+        .unwrap();
+    assert_message_lifecycle(&events, reason);
+    let mut blocks = Vec::new();
+    let mut fragments = String::new();
+    for event in events {
+        match event.event.as_str() {
+            "content_block_start" => {
+                blocks.push(event.data["content_block"].clone());
+                fragments.clear();
+            }
+            "content_block_delta" => {
+                let delta = &event.data["delta"];
+                match delta["type"].as_str().unwrap() {
+                    "input_json_delta" => {
+                        fragments.push_str(delta["partial_json"].as_str().unwrap())
+                    }
+                    "text_delta" => fragments.push_str(delta["text"].as_str().unwrap()),
+                    other => panic!("unexpected delta {other}"),
+                }
+            }
+            "content_block_stop" => {
+                let block = blocks.last_mut().unwrap();
+                if block["type"] == "tool_use" && !fragments.is_empty() {
+                    block["input"] = serde_json::from_str(&fragments).unwrap();
+                } else if block["type"] == "text" {
+                    block["text"] = json!(fragments);
+                }
+            }
+            _ => {}
+        }
+    }
+    blocks
+}
+
+#[tokio::test]
+#[serial]
+async fn hidden_only_response_can_be_replayed_as_assistant_history() {
+    temp_env::async_with_vars(ENV, async {
+        let hidden_only = replay_chunks([
+            json!({"tool_calls": [tool_call(0, "hidden", r#"{"path":"/private"}"#)]}),
+        ], "tool_calls");
+        let answer = replay_chunks([json!({"content":"Pong."})], "stop");
+        let svc = HarnessService::start([hidden_only.clone(), answer.clone(), hidden_only, answer]).await;
+        let mut hidden = tool("hidden");
+        hidden["defer_loading"] = json!(true);
+        let mut prior_text = None;
+        for stream in [false, true] {
+            let mut body = json!({"model": MODEL, "max_tokens": 128, "stream": stream,
+                "tools": [tool("ping"), hidden],
+                "messages": [{"role":"user", "content":"Ping."}]});
+            let response = post_messages(&svc, &body).await;
+            assert_eq!(response.status(), reqwest::StatusCode::OK);
+            let blocks = response_blocks(response, stream, "end_turn").await;
+            assert_eq!(blocks.len(), 1);
+            assert_eq!(blocks[0]["type"], "text");
+            let text = blocks[0]["text"].as_str().unwrap();
+            assert!(!text.trim().is_empty());
+            assert!(!text.contains("hidden") && !text.contains("/private"));
+            assert_eq!(prior_text.get_or_insert_with(|| text.to_owned()).as_str(), text);
+
+            body["stream"] = json!(false);
+            body["messages"] = json!([body["messages"][0],
+                {"role":"assistant", "content":blocks},
+                {"role":"user", "content":"Try again."}]);
+            let continued = post_messages(&svc, &body).await;
+            assert_eq!(continued.status(), reqwest::StatusCode::OK);
+            assert_eq!(continued.json::<Value>().await.unwrap()["content"][0]["text"], "Pong.");
+            let requests = svc.engine.take_requests().await;
+            assert!(matches!(&requests[1].inner.messages[1],
+                ChatCompletionRequestMessage::Assistant(assistant)
+                    if assistant.tool_calls.is_none() && matches!(&assistant.content,
+                        Some(ChatCompletionRequestAssistantMessageContent::Text(content)) if content == text)));
+        }
         svc.shutdown().await;
     }).await;
 }
@@ -1063,27 +1301,86 @@ async fn tool_result_round_trip_reaches_the_chat_engine() {
 async fn count_tokens_returns_exact_estimate_without_calling_engine() {
     temp_env::async_with_vars(ENV, async {
         let svc = HarnessService::start(Vec::<Script>::new()).await;
-        let response = svc
-            .client
-            .post(format!("{}/v1/messages/count_tokens", svc.base_url))
-            .json(&json!({
-                "model": MODEL,
-                "system": "You are helpful.",
-                "messages": [{
-                    "role": "user",
-                    "content": "Hello, world! This is a test message."
-                }]
-            }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), reqwest::StatusCode::OK);
         assert_eq!(
-            response.json::<Value>().await.unwrap(),
+            count_tokens(
+                &svc,
+                &json!({
+                    "model": MODEL,
+                    "system": "You are helpful.",
+                    "messages": [{
+                        "role": "user",
+                        "content": "Hello, world! This is a test message."
+                    }]
+                })
+            )
+            .await,
             json!({"input_tokens": 19})
         );
         assert!(svc.engine.take_requests().await.is_empty());
 
+        svc.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn count_tokens_uses_visible_tools_and_stays_permissive() {
+    temp_env::async_with_vars(ENV, async {
+        let svc = HarnessService::start([]).await;
+        let mut hidden = tool("hidden");
+        hidden["defer_loading"] = json!(true);
+        let base = json!({"model": MODEL, "messages": [{"role":"user", "content":"Ping."}],
+            "tools": [tool("ping")]});
+        let mut deferred = base.clone();
+        deferred["tools"] = json!([tool("ping"), hidden]);
+        assert_eq!(
+            count_tokens(&svc, &deferred).await,
+            count_tokens(&svc, &base).await
+        );
+
+        let mut discovered = deferred.clone();
+        discovered["messages"] = json!([
+            base["messages"][0],
+            {"role":"assistant", "content":[
+                {"type":"tool_use", "id":"toolu_search", "name":"ping", "input":{}}
+            ]},
+            {"role":"user", "content":[{"type":"tool_result", "tool_use_id":"toolu_search",
+                "content":[{"type":"tool_reference", "tool_name":"hidden"}]}]}
+        ]);
+        let mut projected = discovered.clone();
+        projected["tools"][1] = tool("hidden");
+        projected["messages"][2]["content"][0]["content"] = json!("Available tool: hidden\n");
+        let expected = count_tokens(&svc, &projected).await;
+        assert_eq!(count_tokens(&svc, &discovered).await, expected);
+
+        let mut unpaired = discovered.clone();
+        unpaired["messages"][2]["content"][0]["tool_use_id"] = json!("toolu_missing");
+        let mut old_estimate = unpaired.clone();
+        old_estimate["tools"][1] = tool("hidden");
+        assert_eq!(
+            count_tokens(&svc, &unpaired).await,
+            count_tokens(&svc, &old_estimate).await
+        );
+
+        // Count Tokens used to accept server tools without a schema and ignore
+        // arbitrary defer_loading values. Preserve both behaviors.
+        let mut permissive = base;
+        permissive["tools"] = json!([
+            {"name":"web_search", "type":"web_search_20260209", "defer_loading":"legacy"},
+            hidden
+        ]);
+        let mut legacy = permissive.clone();
+        legacy["tools"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("defer_loading");
+        legacy["tools"][1] = tool("hidden");
+        assert_eq!(
+            count_tokens(&svc, &permissive).await,
+            count_tokens(&svc, &legacy).await
+        );
+        assert!(svc.engine.take_requests().await.is_empty());
         svc.shutdown().await;
     })
     .await;

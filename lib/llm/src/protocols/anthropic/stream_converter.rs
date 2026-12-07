@@ -23,6 +23,8 @@ use super::types::{
 use crate::protocols::openai::chat_completions::NvCreateChatCompletionStreamResponse;
 use crate::protocols::unified::AnthropicContext;
 
+pub(crate) const HIDDEN_TOOL_FALLBACK_TEXT: &str = "I couldn't complete the requested tool call.";
+
 /// State machine that converts a chat completion stream into Anthropic SSE events.
 pub struct AnthropicStreamConverter {
     model: String,
@@ -240,12 +242,14 @@ impl AnthropicStreamConverter {
         let last_call = self.tool_call_states.len().checked_sub(1);
 
         let mut has_emitted = self.tool_call_states.iter().any(|call| call.has_emitted);
-        let call_limit = if self
+        let disable_parallel = self
             .api_context
             .as_ref()
-            .is_some_and(|ctx| ctx.disable_parallel_tool_use)
-        {
-            usize::from(!has_emitted)
+            .is_some_and(|ctx| ctx.disable_parallel_tool_use);
+        // A pending first visible call may still complete after an early flush.
+        // At EOF, skip calls that cannot be emitted and keep the first valid one.
+        let call_limit = if disable_parallel && !is_final {
+            1
         } else {
             usize::MAX
         };
@@ -260,6 +264,9 @@ impl AnthropicStreamConverter {
             .take(call_limit)
             .filter(|(_, tool_call)| !tool_call.has_emitted && (is_final || tool_call.needs_flush))
         {
+            if disable_parallel && has_emitted {
+                break;
+            }
             let raw: String = tool_call
                 .argument_fragments
                 .iter()
@@ -364,6 +371,19 @@ impl AnthropicStreamConverter {
 
         if is_final {
             drain_pending_text(&mut self.pending_text, None, &mut block_index, &mut events);
+            if block_index == 0
+                && self
+                    .tool_call_states
+                    .iter()
+                    .any(|call| call.is_emit_ready() && self.hidden_tools.contains(&call.name))
+            {
+                // An empty assistant message cannot be replayed as history.
+                append_text_block(
+                    [(HIDDEN_TOOL_FALLBACK_TEXT.into(), self.usage.clone())],
+                    &mut block_index,
+                    &mut events,
+                );
+            }
         }
         self.next_block_index = block_index;
         events
@@ -782,36 +802,44 @@ fn drain_pending_text(
         None => pending_text.len(),
     };
     for text in pending_text.drain(..count) {
-        events.push((
-            "content_block_start",
-            AnthropicStreamEvent::ContentBlockStart {
-                index: *block_index,
-                content_block: AnthropicResponseContentBlock::Text {
-                    text: String::new(),
-                    citations: None,
-                },
-            },
-            None,
-        ));
-        for (fragment, usage) in text.fragments {
-            events.push((
-                "content_block_delta",
-                AnthropicStreamEvent::ContentBlockDelta {
-                    index: *block_index,
-                    delta: AnthropicDelta::TextDelta { text: fragment },
-                },
-                Some(usage),
-            ));
-        }
-        events.push((
-            "content_block_stop",
-            AnthropicStreamEvent::ContentBlockStop {
-                index: *block_index,
-            },
-            None,
-        ));
-        *block_index += 1;
+        append_text_block(text.fragments, block_index, events);
     }
+}
+
+fn append_text_block(
+    fragments: impl IntoIterator<Item = (String, AnthropicUsage)>,
+    block_index: &mut u32,
+    events: &mut Vec<(&'static str, AnthropicStreamEvent, Option<AnthropicUsage>)>,
+) {
+    events.push((
+        "content_block_start",
+        AnthropicStreamEvent::ContentBlockStart {
+            index: *block_index,
+            content_block: AnthropicResponseContentBlock::Text {
+                text: String::new(),
+                citations: None,
+            },
+        },
+        None,
+    ));
+    for (fragment, usage) in fragments {
+        events.push((
+            "content_block_delta",
+            AnthropicStreamEvent::ContentBlockDelta {
+                index: *block_index,
+                delta: AnthropicDelta::TextDelta { text: fragment },
+            },
+            Some(usage),
+        ));
+    }
+    events.push((
+        "content_block_stop",
+        AnthropicStreamEvent::ContentBlockStop {
+            index: *block_index,
+        },
+        None,
+    ));
+    *block_index += 1;
 }
 
 fn make_sse_event(event_type: &str, event: &AnthropicStreamEvent) -> Result<Event, anyhow::Error> {
