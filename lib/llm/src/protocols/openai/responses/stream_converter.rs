@@ -15,16 +15,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use axum::response::sse::Event;
 use dynamo_protocols::types::responses::{
     AssistantRole, ErrorObject, FunctionToolCall, IncompleteDetails, InputTokenDetails,
-    Instructions, OutputContent, OutputItem, OutputMessage, OutputMessageContent, OutputStatus,
-    OutputTextContent, OutputTokenDetails, ReasoningItem, ReasoningItemContent,
+    Instructions, LogProb, OutputContent, OutputItem, OutputMessage, OutputMessageContent,
+    OutputStatus, OutputTextContent, OutputTokenDetails, ReasoningItem, ReasoningItemContent,
     ReasoningTextContent, Response, ResponseCompletedEvent, ResponseContentPartAddedEvent,
     ResponseContentPartDoneEvent, ResponseCreatedEvent, ResponseFailedEvent,
     ResponseFunctionCallArgumentsDeltaEvent, ResponseFunctionCallArgumentsDoneEvent,
-    ResponseInProgressEvent, ResponseIncompleteEvent, ResponseOutputItemAddedEvent,
-    ResponseOutputItemDoneEvent, ResponseReasoningTextDeltaEvent, ResponseReasoningTextDoneEvent,
-    ResponseStreamEvent, ResponseTextDeltaEvent, ResponseTextDoneEvent, ResponseTextParam,
-    ResponseUsage, ServiceTier, Status, TextResponseFormatConfiguration, ToolChoiceOptions,
-    ToolChoiceParam, Truncation,
+    ResponseInProgressEvent, ResponseIncompleteEvent, ResponseLogProb,
+    ResponseOutputItemAddedEvent, ResponseOutputItemDoneEvent, ResponseReasoningTextDeltaEvent,
+    ResponseReasoningTextDoneEvent, ResponseStreamEvent, ResponseTextDeltaEvent,
+    ResponseTextDoneEvent, ResponseTextParam, ResponseTopLobProb, ResponseUsage, ServiceTier,
+    Status, TextResponseFormatConfiguration, ToolChoiceOptions, ToolChoiceParam, Truncation,
 };
 use serde::{
     Serialize,
@@ -34,9 +34,27 @@ use uuid::Uuid;
 
 use dynamo_protocols::types::{ChatCompletionMessageContent, FinishReason};
 
-use super::{ResponseParams, responses_incomplete_reason};
+use super::{ResponseParams, convert_top_logprobs, responses_incomplete_reason};
 use crate::protocols::openai::chat_completions::NvCreateChatCompletionStreamResponse;
 use crate::protocols::unified::ResponsesContext;
+
+fn event_logprobs(logprobs: &[LogProb]) -> Vec<ResponseLogProb> {
+    logprobs
+        .iter()
+        .map(|sample| ResponseLogProb {
+            token: sample.token.clone(),
+            logprob: sample.logprob,
+            top_logprobs: sample
+                .top_logprobs
+                .iter()
+                .map(|item| ResponseTopLobProb {
+                    token: item.token.clone(),
+                    logprob: item.logprob,
+                })
+                .collect(),
+        })
+        .collect()
+}
 
 /// State machine that converts a chat completion stream into Responses API events.
 pub struct ResponseStreamConverter {
@@ -55,6 +73,7 @@ pub struct ResponseStreamConverter {
     message_output_index: u32,
     message_output_status: Option<OutputStatus>,
     accumulated_text: String,
+    accumulated_logprobs: Vec<LogProb>,
     // Ordered reasoning spans; a new item opens when reasoning resumes after
     // a tool call.
     reasoning_items: Vec<ReasoningState>,
@@ -141,6 +160,7 @@ impl ResponseStreamConverter {
             message_output_index: 0,
             message_output_status: None,
             accumulated_text: String::new(),
+            accumulated_logprobs: Vec::new(),
             reasoning_items: Vec::new(),
             active_reasoning_index: None,
             function_call_items: Vec::new(),
@@ -349,7 +369,7 @@ impl ResponseStreamConverter {
             reasoning: self.params.reasoning.clone(),
             safety_identifier: self.params.safety_identifier.clone(),
             service_tier: Some(self.params.service_tier.unwrap_or(ServiceTier::Auto)),
-            top_logprobs: Some(0),
+            top_logprobs: Some(convert_top_logprobs(self.params.top_logprobs).unwrap_or(0)),
             usage: self.usage.clone(),
         }
     }
@@ -497,6 +517,11 @@ impl ResponseStreamConverter {
 
                 // Emit text delta
                 self.accumulated_text.push_str(content);
+                let logprobs = self
+                    .params
+                    .visible_logprobs(content, choice.logprobs.as_ref());
+                let delta_logprobs = event_logprobs(&logprobs);
+                self.accumulated_logprobs.extend(logprobs);
                 let text_delta =
                     ResponseStreamEvent::ResponseOutputTextDelta(ResponseTextDeltaEvent {
                         sequence_number: self.next_seq(),
@@ -504,7 +529,7 @@ impl ResponseStreamConverter {
                         output_index: self.message_output_index,
                         content_index: 0,
                         delta: content.to_string(),
-                        logprobs: Some(vec![]),
+                        logprobs: Some(delta_logprobs),
                     });
                 events.push(self.make_sse_event(&text_delta));
             }
@@ -816,7 +841,7 @@ impl ResponseStreamConverter {
             content: vec![OutputMessageContent::OutputText(OutputTextContent {
                 text: self.accumulated_text.clone(),
                 annotations: vec![],
-                logprobs: Some(vec![]),
+                logprobs: Some(self.accumulated_logprobs.clone()),
             })],
             role: AssistantRole::Assistant,
             phase: None,
@@ -884,7 +909,7 @@ impl ResponseStreamConverter {
             output_index: self.message_output_index,
             content_index: 0,
             text: self.accumulated_text.clone(),
-            logprobs: Some(vec![]),
+            logprobs: Some(event_logprobs(&self.accumulated_logprobs)),
         });
         events.push(self.make_sse_event(&text_done));
 
@@ -897,7 +922,7 @@ impl ResponseStreamConverter {
                 part: OutputContent::OutputText(OutputTextContent {
                     text: self.accumulated_text.clone(),
                     annotations: vec![],
-                    logprobs: Some(vec![]),
+                    logprobs: Some(self.accumulated_logprobs.clone()),
                 }),
             });
         events.push(self.make_sse_event(&part_done));

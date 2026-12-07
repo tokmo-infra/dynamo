@@ -11,15 +11,15 @@ use std::collections::{HashMap, HashSet};
 use dynamo_protocols::types::responses::{
     AssistantRole, FunctionCallOutput, FunctionToolCall, IncludeEnum, IncompleteDetails,
     InputContent, InputImageContent, InputItem, InputOutputMessageContent, InputParam, InputRole,
-    InputTokenDetails, Instructions, Item, MessageItem, NamespaceToolParamTool, OutputItem,
-    OutputMessage, OutputMessageContent, OutputStatus, OutputTextContent, OutputTokenDetails,
-    PromptCacheRetention, Reasoning, ReasoningItem, ReasoningItemContent, ReasoningTextContent,
-    Response, ResponseTextParam, ResponseUsage, Role as ResponseRole, ServiceTier, Status,
-    SummaryPart, TextResponseFormatConfiguration, Tool, ToolChoiceAllowed, ToolChoiceAllowedMode,
-    ToolChoiceOptions, ToolChoiceParam, Truncation,
+    InputTokenDetails, Instructions, Item, LogProb, MessageItem, NamespaceToolParamTool,
+    OutputItem, OutputMessage, OutputMessageContent, OutputStatus, OutputTextContent,
+    OutputTokenDetails, PromptCacheRetention, Reasoning, ReasoningItem, ReasoningItemContent,
+    ReasoningTextContent, Response, ResponseTextParam, ResponseUsage, Role as ResponseRole,
+    ServiceTier, Status, SummaryPart, TextResponseFormatConfiguration, Tool, ToolChoiceAllowed,
+    ToolChoiceAllowedMode, ToolChoiceOptions, ToolChoiceParam, TopLogProb, Truncation,
 };
 use dynamo_protocols::types::{
-    ChatCompletionMessageToolCall, ChatCompletionNamedToolChoice,
+    ChatChoiceLogprobs, ChatCompletionMessageToolCall, ChatCompletionNamedToolChoice,
     ChatCompletionRequestAssistantMessage, ChatCompletionRequestAssistantMessageContent,
     ChatCompletionRequestMessage, ChatCompletionRequestMessageContentPartImage,
     ChatCompletionRequestMessageContentPartImageArgs, ChatCompletionRequestMessageContentPartText,
@@ -1014,6 +1014,7 @@ impl TryFrom<NvCreateResponse> for NvCreateChatCompletionRequest {
         }
 
         let top_logprobs = convert_top_logprobs(resp.inner.top_logprobs);
+        let include_logprobs = output_logprobs_requested(resp.inner.include.as_deref());
 
         let (tools, tool_choice) = convert_tools_and_choice(
             resp.inner.tools.as_deref(),
@@ -1050,7 +1051,12 @@ impl TryFrom<NvCreateResponse> for NvCreateChatCompletionRequest {
                 stop: resp.stop,
                 store: resp.inner.store,
                 parallel_tool_calls: resp.inner.parallel_tool_calls,
-                top_logprobs,
+                top_logprobs: if include_logprobs {
+                    Some(top_logprobs.unwrap_or(0))
+                } else {
+                    top_logprobs
+                },
+                logprobs: include_logprobs.then_some(true),
                 metadata: resp
                     .inner
                     .metadata
@@ -1079,6 +1085,65 @@ fn convert_top_logprobs(input: Option<u8>) -> Option<u8> {
     input.map(|x| x.min(20))
 }
 
+fn output_logprobs_requested(include: Option<&[IncludeEnum]>) -> bool {
+    include.is_some_and(|fields| fields.contains(&IncludeEnum::MessageOutputTextLogprobs))
+}
+
+// Chat's parser can split a generation chunk into reasoning, tools, and visible
+// content. Only project a set of scores that reconstructs the exact visible
+// bytes in this chunk. Do not expose refusal, hidden reasoning, or tool tokens.
+fn visible_logprobs(
+    text: &str,
+    choices: Option<&ChatChoiceLogprobs>,
+    limit: usize,
+) -> Vec<LogProb> {
+    let Some(tokens) = choices.and_then(|choice| choice.content.as_deref()) else {
+        return Vec::new();
+    };
+    let mut remaining = text.as_bytes();
+    for token in tokens {
+        let bytes = token
+            .bytes
+            .as_deref()
+            .unwrap_or_else(|| token.token.as_bytes());
+        let Some(tail) = remaining.strip_prefix(bytes) else {
+            return Vec::new();
+        };
+        if bytes.is_empty() || !token.logprob.is_finite() {
+            return Vec::new();
+        }
+        remaining = tail;
+    }
+    if !remaining.is_empty() {
+        return Vec::new();
+    }
+    tokens
+        .iter()
+        .map(|token| LogProb {
+            bytes: token
+                .bytes
+                .clone()
+                .unwrap_or_else(|| token.token.as_bytes().to_vec()),
+            token: token.token.clone(),
+            logprob: f64::from(token.logprob),
+            top_logprobs: token
+                .top_logprobs
+                .iter()
+                .take(limit)
+                .filter(|candidate| candidate.logprob.is_finite())
+                .map(|candidate| TopLogProb {
+                    bytes: candidate
+                        .bytes
+                        .clone()
+                        .unwrap_or_else(|| candidate.token.as_bytes().to_vec()),
+                    token: candidate.token.clone(),
+                    logprob: f64::from(candidate.logprob),
+                })
+                .collect(),
+        })
+        .collect()
+}
+
 // ---------------------------------------------------------------------------
 // Chat Completions -> Responses API response conversion
 // ---------------------------------------------------------------------------
@@ -1105,6 +1170,7 @@ pub struct ResponseParams {
     pub text: Option<ResponseTextParam>,
     pub service_tier: Option<ServiceTier>,
     pub include: Option<Vec<IncludeEnum>>,
+    pub top_logprobs: Option<u8>,
     pub truncation: Option<Truncation>,
     /// OpenResponses spec requires these fields on the response body. Upstream
     /// `CreateResponse` doesn't model them on the request yet, so for now they
@@ -1138,6 +1204,17 @@ pub(crate) fn responses_incomplete_reason(
 }
 
 impl ResponseParams {
+    fn visible_logprobs(&self, text: &str, choices: Option<&ChatChoiceLogprobs>) -> Vec<LogProb> {
+        if !output_logprobs_requested(self.include.as_deref()) {
+            return Vec::new();
+        }
+        visible_logprobs(
+            text,
+            choices,
+            usize::from(convert_top_logprobs(self.top_logprobs).unwrap_or(0)),
+        )
+    }
+
     fn reasoning_summary_requested(&self) -> bool {
         self.reasoning
             .as_ref()
@@ -1198,7 +1275,7 @@ pub(super) fn normalize_tools(tools: Vec<Tool>) -> Vec<Tool> {
 }
 
 /// Build an assistant text message output item.
-fn make_text_message(id: String, text: String) -> OutputItem {
+fn make_text_message(id: String, text: String, logprobs: Vec<LogProb>) -> OutputItem {
     OutputItem::Message(OutputMessage {
         id,
         role: AssistantRole::Assistant,
@@ -1207,7 +1284,7 @@ fn make_text_message(id: String, text: String) -> OutputItem {
         content: vec![OutputMessageContent::OutputText(OutputTextContent {
             text,
             annotations: vec![],
-            logprobs: Some(vec![]),
+            logprobs: Some(logprobs),
         })],
     })
 }
@@ -1293,15 +1370,20 @@ pub fn chat_completion_to_response(
         if let Some(content_text) = content_text
             && !content_text.is_empty()
         {
-            output.push(make_text_message(message_id.clone(), content_text));
+            let logprobs = params.visible_logprobs(&content_text, choice.logprobs.as_ref());
+            output.push(make_text_message(
+                message_id.clone(),
+                content_text,
+                logprobs,
+            ));
         }
 
         if output.is_empty() {
-            output.push(make_text_message(message_id, String::new()));
+            output.push(make_text_message(message_id, String::new(), Vec::new()));
         }
     } else {
         tracing::warn!("No choices in chat completion response, using empty content");
-        output.push(make_text_message(message_id, String::new()));
+        output.push(make_text_message(message_id, String::new(), Vec::new()));
     }
 
     // Apply `include` filtering: strip logprobs from output text unless
@@ -1399,7 +1481,7 @@ pub fn chat_completion_to_response(
         reasoning: params.reasoning.clone(),
         safety_identifier: params.safety_identifier.clone(),
         service_tier: Some(params.service_tier.unwrap_or(ServiceTier::Auto)),
-        top_logprobs: Some(0),
+        top_logprobs: Some(convert_top_logprobs(params.top_logprobs).unwrap_or(0)),
         usage: chat_resp.usage.map(|u| ResponseUsage {
             input_tokens: u.prompt_tokens,
             input_tokens_details: InputTokenDetails {

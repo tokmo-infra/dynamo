@@ -472,6 +472,66 @@ async fn streaming_text_baseline() {
 
 #[tokio::test]
 #[serial]
+async fn output_logprobs_follow_visible_text_in_json_and_sse() {
+    temp_env::async_with_vars(ENV, async {
+        use dynamo_llm::protocols::Annotated;
+        use dynamo_llm::protocols::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+
+        let chunk = |content: Option<&str>, reasoning: Option<&str>, score_token: &str, finish: Option<&str>| {
+            let mut delta = json!({"role":"assistant","content":content});
+            if let Some(reasoning) = reasoning { delta["reasoning_content"] = json!(reasoning); }
+            let data = serde_json::from_value::<NvCreateChatCompletionStreamResponse>(json!({
+                "id":"chatcmpl-cpu", "model":MODEL, "object":"chat.completion.chunk", "created":1,
+                "choices":[{"index":0,"delta":delta,"finish_reason":finish,
+                    "logprobs":{"content":[{"token":score_token,"logprob":-0.75,"bytes":score_token.as_bytes(),
+                        "top_logprobs":[{"token":"candidate","logprob":-1.25,"bytes":[99]}]}]}}]
+            })).unwrap();
+            Annotated::from_data(data)
+        };
+        let clean = vec![chunk(Some("Hello"), None, "Hello", None),
+                         chunk(Some("!"), None, "!", Some("stop"))];
+        let mixed = vec![chunk(Some("Hello"), Some("private"), "privateHello", None),
+                         chunk(Some("!"), None, "!", Some("stop"))];
+        let svc = HarnessService::start([clean.clone(), clean.clone(), clean, mixed]).await;
+        for (stream, k, include, mismatch) in [(false, Some(1), true, false), (true, Some(0), true, false),
+                                               (false, Some(1), false, false), (true, None, true, true)] {
+            let mut request = json!({"model":MODEL, "input":"ping", "stream":stream});
+            if let Some(k) = k { request["top_logprobs"] = json!(k); }
+            if include { request["include"] = json!(["message.output_text.logprobs"]); }
+            let reply = post_responses(&svc, &request).await;
+            assert_eq!(reply.status(), reqwest::StatusCode::OK);
+            let body = if stream {
+                let events = parse_json_sse(&reply.text().await.unwrap()).await.unwrap();
+                let deltas: Vec<_> = events.iter().filter(|e| e.event == "response.output_text.delta").collect();
+                assert_eq!(deltas.len(), 2);
+                if mismatch { assert_eq!(deltas[0].data["logprobs"], json!([])); }
+                else { assert_eq!(deltas[0].data["logprobs"][0]["token"], "Hello"); }
+                assert_eq!(deltas[1].data["logprobs"][0]["token"], "!");
+                let done = &events.iter().find(|e| e.event == "response.output_text.done").unwrap().data;
+                assert_eq!(done["logprobs"].as_array().unwrap().len(), if mismatch {1} else {2});
+                events.iter().find(|e| e.event == "response.completed").unwrap().data["response"].clone()
+            } else { reply.json::<Value>().await.unwrap() };
+            assert_eq!(body["top_logprobs"], k.unwrap_or(0));
+            let output = &body["output"][0]["content"][0];
+            assert_eq!(output["text"], "Hello!");
+            let scores = output["logprobs"].as_array().unwrap();
+            assert_eq!(scores.len(), if !include {0} else if mismatch {1} else {2});
+            if include {
+                assert_eq!(scores.last().unwrap()["token"], "!");
+                assert_eq!(scores[0]["logprob"], -0.75);
+                assert_eq!(scores[0]["top_logprobs"].as_array().unwrap().len(), k.unwrap_or(0) as usize);
+            }
+        }
+        let requests = svc.engine.take_requests().await;
+        assert_eq!(requests.len(), 4);
+        assert_eq!(requests.iter().map(|r| r.inner.logprobs).collect::<Vec<_>>(), [Some(true),Some(true),None,Some(true)]);
+        assert_eq!(requests.iter().map(|r| r.inner.top_logprobs).collect::<Vec<_>>(), [Some(1),Some(0),Some(1),Some(0)]);
+        svc.shutdown().await;
+    }).await;
+}
+
+#[tokio::test]
+#[serial]
 async fn streaming_backend_error_closes_partial_output_and_counts_failure() {
     temp_env::async_with_vars(ENV, async {
         const ERROR_MESSAGE: &str =
