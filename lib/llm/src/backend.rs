@@ -1185,11 +1185,23 @@ impl Decoder {
             tokens.push(token);
 
             if let Some(stop_trigger) = stop_trigger {
+                // A stop match can clear its jail while trimming through the
+                // middle of a sampled token. Compare the entire frame so an
+                // in-frame release is safe but a clipped token carries no score.
+                let untrimmed = tokens
+                    .iter()
+                    .flatten()
+                    .try_fold(text.as_deref().unwrap_or_default(), |rest, token| {
+                        rest.strip_prefix(token.as_str())
+                    })
+                    == Some("");
                 return Ok(SeqResult {
                     tokens,
                     text,
                     stop_trigger: Some(stop_trigger),
-                    scores_unaligned: started_with_jailed_text || self.jailed_bytes != 0,
+                    scores_unaligned: started_with_jailed_text
+                        || self.jailed_bytes != 0
+                        || !untrimmed,
                 });
             }
         }
@@ -1526,7 +1538,7 @@ mod tests {
         let hf = ::tokenizers::Tokenizer::from_bytes(serde_json::to_vec(&serde_json::json!({
             "version": "1.0", "added_tokens": [],
             "decoder": {"type": "ByteLevel", "add_prefix_space":true, "trim_offsets":true, "use_regex":true},
-            "model": {"type": "BPE", "vocab":{"ä":163,"¸":119,"Ń":258,"a":1,"b":2,"c":3}, "merges": []}
+            "model": {"type": "BPE", "vocab":{"ä":163,"¸":119,"Ń":258,"a":1,"b":2,"c":3,"boxes":4}, "merges": []}
         })).unwrap()).unwrap();
         let partial = crate::model_card::partial_byte_level_tokens(&hf).unwrap();
         assert_eq!(partial.get(&163).map(Vec::as_slice), Some(&[0xe4][..]));
@@ -1557,6 +1569,7 @@ mod tests {
             ),
             (vec![vec![163], vec![1]], None, "�a", vec![]),
             (vec![vec![163, 1]], None, "�a", vec![]),
+            (vec![vec![4]], Some("ox"), "b", vec![]),
             (
                 vec![vec![1, 3]],
                 Some("ab"),
@@ -1615,6 +1628,13 @@ mod tests {
             let options = DeltaGeneratorOptions::new(None, None, true, None);
             let mut generator = DeltaGenerator::new("ds41-cpu".into(), options, "cpu".into());
             let stream = stream.map(move |chunk| {
+                if stop == Some("ox") {
+                    // The plain Completions converter sees these scores before
+                    // the DS4.1 parser can independently reject the mismatch.
+                    assert!(chunk.data.as_ref().is_none_or(|data| {
+                        data.log_probs.is_none() && data.top_logprobs.is_none()
+                    }));
+                }
                 chunk.map_data(|data| {
                     generator
                         .choice_from_postprocessor(data)
