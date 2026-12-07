@@ -492,9 +492,10 @@ async fn output_logprobs_follow_visible_text_in_json_and_sse() {
                          chunk(Some("!"), None, "!", Some("stop"))];
         let mixed = vec![chunk(Some("Hello"), Some("private"), "privateHello", None),
                          chunk(Some("!"), None, "!", Some("stop"))];
-        let svc = HarnessService::start([clean.clone(), clean.clone(), clean, mixed]).await;
-        for (stream, k, include, mismatch) in [(false, Some(1), true, false), (true, Some(0), true, false),
-                                               (false, Some(1), false, false), (true, None, true, true)] {
+        let svc = HarnessService::start([clean.clone(), clean.clone(), clean.clone(), clean, mixed]).await;
+        for (stream, k, include, mismatch) in [(false, Some(1), true, false), (true, Some(0), false, false),
+                                               (false, Some(0), false, false), (false, None, false, false),
+                                               (true, None, true, true)] {
             let mut request = json!({"model":MODEL, "input":"ping", "stream":stream});
             if let Some(k) = k { request["top_logprobs"] = json!(k); }
             if include { request["include"] = json!(["message.output_text.logprobs"]); }
@@ -515,17 +516,17 @@ async fn output_logprobs_follow_visible_text_in_json_and_sse() {
             let output = &body["output"][0]["content"][0];
             assert_eq!(output["text"], "Hello!");
             let scores = output["logprobs"].as_array().unwrap();
-            assert_eq!(scores.len(), if !include {0} else if mismatch {1} else {2});
-            if include {
+            assert_eq!(scores.len(), if !(include || k.is_some()) {0} else if mismatch {1} else {2});
+            if include || k.is_some() {
                 assert_eq!(scores.last().unwrap()["token"], "!");
                 assert_eq!(scores[0]["logprob"], -0.75);
                 assert_eq!(scores[0]["top_logprobs"].as_array().unwrap().len(), k.unwrap_or(0) as usize);
             }
         }
         let requests = svc.engine.take_requests().await;
-        assert_eq!(requests.len(), 4);
-        assert_eq!(requests.iter().map(|r| r.inner.logprobs).collect::<Vec<_>>(), [Some(true),Some(true),None,Some(true)]);
-        assert_eq!(requests.iter().map(|r| r.inner.top_logprobs).collect::<Vec<_>>(), [Some(1),Some(0),Some(1),Some(0)]);
+        assert_eq!(requests.len(), 5);
+        assert_eq!(requests.iter().map(|r| r.inner.logprobs).collect::<Vec<_>>(), [Some(true),Some(true),Some(true),None,Some(true)]);
+        assert_eq!(requests.iter().map(|r| r.inner.top_logprobs).collect::<Vec<_>>(), [Some(1),Some(0),Some(0),None,Some(0)]);
         svc.shutdown().await;
     }).await;
 }

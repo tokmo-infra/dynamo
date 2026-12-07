@@ -1014,7 +1014,8 @@ impl TryFrom<NvCreateResponse> for NvCreateChatCompletionRequest {
         }
 
         let top_logprobs = convert_top_logprobs(resp.inner.top_logprobs);
-        let include_logprobs = output_logprobs_requested(resp.inner.include.as_deref());
+        let include_logprobs =
+            output_logprobs_requested(resp.inner.include.as_deref(), top_logprobs);
 
         let (tools, tool_choice) = convert_tools_and_choice(
             resp.inner.tools.as_deref(),
@@ -1085,8 +1086,11 @@ fn convert_top_logprobs(input: Option<u8>) -> Option<u8> {
     input.map(|x| x.min(20))
 }
 
-fn output_logprobs_requested(include: Option<&[IncludeEnum]>) -> bool {
-    include.is_some_and(|fields| fields.contains(&IncludeEnum::MessageOutputTextLogprobs))
+fn output_logprobs_requested(include: Option<&[IncludeEnum]>, top_logprobs: Option<u8>) -> bool {
+    // An explicit count is also an opt-in. In particular zero asks for only
+    // the sampled token's score in the DS4.1 Responses compatibility surface.
+    top_logprobs.is_some()
+        || include.is_some_and(|fields| fields.contains(&IncludeEnum::MessageOutputTextLogprobs))
 }
 
 // Chat's parser can split a generation chunk into reasoning, tools, and visible
@@ -1205,7 +1209,7 @@ pub(crate) fn responses_incomplete_reason(
 
 impl ResponseParams {
     fn visible_logprobs(&self, text: &str, choices: Option<&ChatChoiceLogprobs>) -> Vec<LogProb> {
-        if !output_logprobs_requested(self.include.as_deref()) {
+        if !output_logprobs_requested(self.include.as_deref(), self.top_logprobs) {
             return Vec::new();
         }
         visible_logprobs(
@@ -1384,24 +1388,6 @@ pub fn chat_completion_to_response(
     } else {
         tracing::warn!("No choices in chat completion response, using empty content");
         output.push(make_text_message(message_id, String::new(), Vec::new()));
-    }
-
-    // Apply `include` filtering: strip logprobs from output text unless
-    // the caller explicitly requested them via `message.output_text.logprobs`.
-    let keep_logprobs = params
-        .include
-        .as_ref()
-        .is_some_and(|inc| inc.contains(&IncludeEnum::MessageOutputTextLogprobs));
-    for item in &mut output {
-        if let OutputItem::Message(msg) = item {
-            for content in &mut msg.content {
-                if let OutputMessageContent::OutputText(text) = content
-                    && (!keep_logprobs || text.logprobs.is_none())
-                {
-                    text.logprobs = Some(Vec::new());
-                }
-            }
-        }
     }
 
     let created_at = chat_resp.created as u64;
