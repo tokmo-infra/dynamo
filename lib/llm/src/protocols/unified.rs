@@ -192,6 +192,14 @@ impl TryFrom<NvCreateResponse> for UnifiedRequest {
     type Error = anyhow::Error;
 
     fn try_from(req: NvCreateResponse) -> Result<Self, Self::Error> {
+        Self::from_responses_with_tool_names(req).map(|(request, _)| request)
+    }
+}
+
+impl UnifiedRequest {
+    pub(crate) fn from_responses_with_tool_names(
+        req: NvCreateResponse,
+    ) -> anyhow::Result<(Self, crate::protocols::openai::responses::ToolNameMap)> {
         // Capture API-specific fields BEFORE the lossy conversion
         let responses_ctx = ResponsesContext {
             previous_response_id: req.inner.previous_response_id.clone(),
@@ -201,13 +209,15 @@ impl TryFrom<NvCreateResponse> for UnifiedRequest {
             store: req.inner.store.unwrap_or(false),
         };
 
-        // Perform the existing lossy conversion
-        let inner: NvCreateChatCompletionRequest = req.try_into()?;
+        let (inner, tool_names) = req.into_chat_with_tool_names()?;
 
-        Ok(Self {
-            inner,
-            api_context: ApiContext::Responses(responses_ctx),
-        })
+        Ok((
+            Self {
+                inner,
+                api_context: ApiContext::Responses(responses_ctx),
+            },
+            tool_names,
+        ))
     }
 }
 

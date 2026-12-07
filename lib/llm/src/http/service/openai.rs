@@ -4199,12 +4199,9 @@ async fn responses(
         .as_ref()
         .and_then(|ext| ext.require_measured_usage)
         .unwrap_or(false);
-    let response_params = ResponseParams {
+    let mut response_params = ResponseParams {
         require_measured_usage,
-        tool_names: Some(crate::protocols::openai::responses::ToolNameMap::new(
-            request.inner.tools.as_deref().unwrap_or_default(),
-            Some(&request.inner.input),
-        )),
+        tool_names: None,
         model: request.inner.model.clone(),
         temperature: request.inner.temperature,
         top_p: request.inner.top_p,
@@ -4237,16 +4234,16 @@ async fn responses(
     let request_id = request.id().to_string();
     let (orig_request, context) = request.into_parts();
 
-    let unified_request: UnifiedRequest = orig_request.try_into().map_err(|e: anyhow::Error| {
-        tracing::error!(
-            request_id,
-            error = %e,
-            "Failed to convert NvCreateResponse to UnifiedRequest",
-        );
-        let err_response = responses_conversion_error_response(e);
+    let (unified_request, tool_names) = UnifiedRequest::from_responses_with_tool_names(
+        orig_request,
+    )
+    .map_err(|error| {
+        tracing::error!(request_id, %error, "Failed to convert NvCreateResponse to UnifiedRequest");
+        let err_response = responses_conversion_error_response(error);
         inflight_guard.mark_error(extract_error_type_from_response(&err_response));
         err_response
     })?;
+    response_params.tool_names = Some(tool_names);
     // Extract the API context before consuming the UnifiedRequest — this
     // carries Responses-specific fields (previous_response_id, store, etc.)
     // that the stream converter needs for faithful response reconstruction.
@@ -6488,6 +6485,7 @@ mod tests {
             chat_template_args: None,
             thinking_token_budget: None,
             stop: None,
+            ..Default::default()
         }
     }
 

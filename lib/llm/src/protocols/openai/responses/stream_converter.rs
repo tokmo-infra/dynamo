@@ -620,7 +620,7 @@ impl ResponseStreamConverter {
                         let error = ErrorObject {
                             code: "server_error".to_string(),
                             message: format!(
-                                "Backend returned function '{name}' outside allowed_tools"
+                                "Backend returned function '{name}' outside allowed_tools or the effective Responses tool set"
                             ),
                         };
                         let terminal_event = self.append_error_events(error, events);

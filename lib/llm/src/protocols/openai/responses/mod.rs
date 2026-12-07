@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+mod history;
 pub mod stream_converter;
 mod tool_names;
 
@@ -9,14 +10,15 @@ pub use tool_names::ToolNameMap;
 use std::collections::{HashMap, HashSet};
 
 use dynamo_protocols::types::responses::{
-    AssistantRole, FunctionCallOutput, FunctionToolCall, IncludeEnum, IncompleteDetails,
-    InputContent, InputImageContent, InputItem, InputOutputMessageContent, InputParam, InputRole,
-    InputTokenDetails, Instructions, Item, LogProb, MessageItem, NamespaceToolParamTool,
-    OutputItem, OutputMessage, OutputMessageContent, OutputStatus, OutputTextContent,
-    OutputTokenDetails, PromptCacheRetention, Reasoning, ReasoningItem, ReasoningItemContent,
-    ReasoningTextContent, Response, ResponseTextParam, ResponseUsage, Role as ResponseRole,
-    ServiceTier, Status, SummaryPart, TextResponseFormatConfiguration, Tool, ToolChoiceAllowed,
-    ToolChoiceAllowedMode, ToolChoiceOptions, ToolChoiceParam, TopLogProb, Truncation,
+    AssistantRole, CreateResponse, FunctionCallOutput, FunctionToolCall, IncludeEnum,
+    IncompleteDetails, InputContent, InputImageContent, InputItem, InputOutputMessageContent,
+    InputParam, InputRole, InputTokenDetails, Instructions, Item, LogProb, MessageItem,
+    NamespaceToolParamTool, OutputItem, OutputMessage, OutputMessageContent, OutputStatus,
+    OutputTextContent, OutputTokenDetails, PromptCacheRetention, Reasoning, ReasoningItem,
+    ReasoningItemContent, ReasoningTextContent, Response, ResponseTextParam, ResponseUsage,
+    Role as ResponseRole, ServiceTier, Status, SummaryPart, TextResponseFormatConfiguration, Tool,
+    ToolChoiceAllowed, ToolChoiceAllowedMode, ToolChoiceOptions, ToolChoiceParam, TopLogProb,
+    Truncation,
 };
 use dynamo_protocols::types::{
     ChatChoiceLogprobs, ChatChoiceStream, ChatCompletionMessageContent,
@@ -48,6 +50,7 @@ use crate::protocols::common::extensions::{NvExt, NvExtProvider};
 
 /// Request body for `POST /v1/responses`.
 #[derive(ToSchema, Serialize, Deserialize, Validate, Debug, Clone, Default)]
+#[serde(remote = "Self")]
 pub struct NvCreateResponse {
     /// Flattened CreateResponse fields (model, input, temperature, etc.).
     ///
@@ -55,7 +58,7 @@ pub struct NvCreateResponse {
     /// `dynamo-protocols` and mirror upstream async-openai's types.
     #[serde(flatten)]
     #[schema(value_type = Object)]
-    pub inner: dynamo_protocols::types::responses::CreateResponse,
+    pub inner: CreateResponse,
 
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Object)]
@@ -85,6 +88,37 @@ pub struct NvCreateResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Object)]
     pub stop: Option<dynamo_protocols::types::Stop>,
+
+    #[serde(skip)]
+    #[schema(ignore)]
+    pub(crate) plural_web_search_actions: HashMap<usize, history::PluralWebSearchAction>,
+}
+
+impl<'de> Deserialize<'de> for NvCreateResponse {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut body = history::deserialize_request_object(deserializer)?;
+        let actions =
+            history::take_plural_search_actions(&mut body).map_err(serde::de::Error::custom)?;
+        let mut request = Self::deserialize(body).map_err(serde::de::Error::custom)?;
+        request.plural_web_search_actions = actions;
+        Ok(request)
+    }
+}
+
+#[derive(Serialize)]
+struct ResponseRequestWire<'a>(#[serde(with = "NvCreateResponse")] &'a NvCreateResponse);
+
+impl Serialize for NvCreateResponse {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.plural_web_search_actions.is_empty() {
+            return Self::serialize(self, serializer);
+        }
+        let mut body =
+            serde_json::to_value(ResponseRequestWire(self)).map_err(serde::ser::Error::custom)?;
+        history::restore_plural_search_actions(&mut body, &self.plural_web_search_actions)
+            .map_err(serde::ser::Error::custom)?;
+        body.serialize(serializer)
+    }
 }
 
 #[derive(ToSchema, Deserialize, Validate, Debug, Clone)]
@@ -548,15 +582,32 @@ impl PendingAssistant {
     }
 }
 
+/// Tool results and hosted history are supplied by the client. A trailing
+/// context record must also leave the formatter at a generation boundary.
+fn push_client_history(
+    pending: &mut PendingAssistant,
+    messages: &mut Vec<ChatCompletionRequestMessage>,
+    text: String,
+) {
+    std::mem::take(pending).flush_into(messages);
+    messages.push(ChatCompletionRequestMessage::User(
+        ChatCompletionRequestUserMessage {
+            content: ChatCompletionRequestUserMessageContent::Text(text),
+            name: None,
+        },
+    ));
+}
+
 /// Convert InputParam::Items to a Vec of ChatCompletionRequestMessages.
 fn convert_input_items_to_messages(
     items: &[InputItem],
+    plural_web_search_actions: &HashMap<usize, history::PluralWebSearchAction>,
     names: &ToolNameMap,
 ) -> Result<Vec<ChatCompletionRequestMessage>, anyhow::Error> {
     let mut messages = Vec::with_capacity(items.len());
     let mut pending = PendingAssistant::default();
 
-    for item in items {
+    for (index, item) in items.iter().enumerate() {
         match item {
             InputItem::Item(inner_item) => match inner_item {
                 Item::Message(msg_item) => match msg_item {
@@ -652,9 +703,67 @@ fn convert_input_items_to_messages(
                     let text = content.unwrap_or_else(summary);
                     pending.push_reasoning(&text);
                 }
+                Item::ComputerCall(call) => {
+                    pending.push_text(&history::text_record("computer_call", call)?);
+                }
+                Item::ComputerCallOutput(output) => {
+                    // Pairing was validated before projecting any messages. Use the
+                    // ordinary input image path for this client-provided screenshot.
+                    std::mem::take(&mut pending).flush_into(&mut messages);
+                    let fields = serde_json::json!({
+                        "call_id": output.call_id,
+                        "id": output.id,
+                        "status": output.status,
+                    });
+                    messages.push(ChatCompletionRequestMessage::User(
+                        ChatCompletionRequestUserMessage {
+                            content: ChatCompletionRequestUserMessageContent::Array(vec![
+                                ChatCompletionRequestUserMessageContentPart::Text(
+                                    ChatCompletionRequestMessageContentPartText {
+                                        text: history::text_record(
+                                            "computer_call_output screenshot",
+                                            &fields,
+                                        )?,
+                                    },
+                                ),
+                                history::screenshot_image(output)?.into(),
+                            ]),
+                            name: None,
+                        },
+                    ));
+                }
+                Item::ToolSearchCall(call) => {
+                    pending.push_text(&history::text_record("tool_search_call", call)?);
+                }
+                Item::ToolSearchOutput(output) => {
+                    // The function definitions travel in the current tool list after
+                    // policy checks. Preserve the result's identity in the transcript.
+                    let fields = serde_json::json!({
+                        "call_id": output.call_id,
+                        "id": output.id,
+                        "execution": output.execution,
+                        "status": output.status,
+                        "tool_count": output.tools.len(),
+                    });
+                    push_client_history(
+                        &mut pending,
+                        &mut messages,
+                        history::text_record("tool_search_output", &fields)?,
+                    );
+                }
+                Item::WebSearchCall(call) => {
+                    let mut fields = serde_json::to_value(call)?;
+                    if let Some(action) = plural_web_search_actions.get(&index) {
+                        fields["action"] = serde_json::to_value(action)?;
+                    }
+                    push_client_history(
+                        &mut pending,
+                        &mut messages,
+                        history::text_record("web_search_call", &fields)?,
+                    );
+                }
                 other => {
-                    // Unknown / unsupported variants (ComputerCall, WebSearchCall,
-                    // tool-output items other than FunctionCallOutput, etc.). We do
+                    // Unsupported tool and output variants. We do
                     // not have a faithful Chat Completions mapping, but silently
                     // consuming them without flushing would let a following
                     // FunctionCall coalesce with tool_calls from a different
@@ -938,10 +1047,17 @@ impl TryFrom<NvCreateResponse> for NvCreateChatCompletionRequest {
     /// Convert a Responses request using one alias map for tools, history, and choices.
     /// Return an error for tool types or choices that Chat Completions cannot represent.
     fn try_from(resp: NvCreateResponse) -> Result<Self, Self::Error> {
-        let names = ToolNameMap::new(
-            resp.inner.tools.as_deref().unwrap_or_default(),
-            Some(&resp.inner.input),
-        );
+        resp.into_chat_with_tool_names().map(|(chat, _)| chat)
+    }
+}
+
+impl NvCreateResponse {
+    pub(crate) fn into_chat_with_tool_names(
+        self,
+    ) -> anyhow::Result<(NvCreateChatCompletionRequest, ToolNameMap)> {
+        let resp = self;
+        let (effective_tools, has_projected_history) = history::available_tools(&resp)?;
+        let mut names = ToolNameMap::new(&effective_tools, Some(&resp.inner.input));
         let mut messages = Vec::new();
 
         // Prepend instructions as system message if present
@@ -966,7 +1082,11 @@ impl TryFrom<NvCreateResponse> for NvCreateChatCompletionRequest {
                 ));
             }
             InputParam::Items(items) => {
-                let item_messages = convert_input_items_to_messages(items, &names)?;
+                let item_messages = convert_input_items_to_messages(
+                    items,
+                    &resp.plural_web_search_actions,
+                    &names,
+                )?;
                 messages.extend(item_messages);
             }
         }
@@ -1022,10 +1142,13 @@ impl TryFrom<NvCreateResponse> for NvCreateChatCompletionRequest {
             output_logprobs_requested(resp.inner.include.as_deref(), top_logprobs);
 
         let (tools, tool_choice) = convert_tools_and_choice(
-            resp.inner.tools.as_deref(),
+            Some(&effective_tools),
             resp.inner.tool_choice.as_ref(),
             &names,
         )?;
+        if has_projected_history {
+            names.restrict_output_to(tools.as_deref().unwrap_or_default(), tool_choice.as_ref());
+        }
 
         // Determine stream setting: respect caller's preference, default to true for aggregation
         let stream = resp.inner.stream.or(Some(true));
@@ -1046,7 +1169,7 @@ impl TryFrom<NvCreateResponse> for NvCreateChatCompletionRequest {
         // Map service_tier
         let service_tier = resp.inner.service_tier.as_ref().map(convert_service_tier);
 
-        Ok(NvCreateChatCompletionRequest {
+        let chat = NvCreateChatCompletionRequest {
             inner: CreateChatCompletionRequest {
                 messages,
                 model: resp.inner.model.unwrap_or_default(),
@@ -1082,7 +1205,8 @@ impl TryFrom<NvCreateResponse> for NvCreateChatCompletionRequest {
             media_io_kwargs: None,
             return_tokens_as_token_ids: None,
             unsupported_fields: Default::default(),
-        })
+        };
+        Ok((chat, names))
     }
 }
 
@@ -1250,6 +1374,9 @@ impl ResponseParams {
 
     /// No allowlist means unrestricted; an invalid allowlist permits no calls.
     fn allowed_backend_names(&self, names: &ToolNameMap) -> Option<HashSet<String>> {
+        if let Some(allowed) = names.output_names() {
+            return Some(allowed.clone());
+        }
         let Some(ToolChoiceParam::AllowedTools(choice)) = &self.tool_choice else {
             return None;
         };
@@ -1397,7 +1524,7 @@ fn convert_chat_completion(
                     .is_some_and(|allowed| !allowed.contains(&tc.function.name))
             }) {
                 anyhow::bail!(
-                    "Backend returned function '{}' outside allowed_tools",
+                    "Backend returned function '{}' outside allowed_tools or the effective Responses tool set",
                     disallowed.function.name
                 );
             }
@@ -1612,6 +1739,7 @@ mod tests {
             chat_template_args: None,
             thinking_token_budget: None,
             stop: None,
+            ..Default::default()
         }
     }
 
@@ -2609,6 +2737,7 @@ mod tests {
                 chat_template_args: None,
                 thinking_token_budget: None,
                 stop: None,
+                ..Default::default()
             };
 
             let chat_req: NvCreateChatCompletionRequest = req.try_into().unwrap();
@@ -2684,7 +2813,7 @@ mod tests {
         // catch-all, the two FunctionCalls would coalesce into a single
         // assistant `tool_calls` list despite being different semantic turns.
         use dynamo_protocols::types::responses::{
-            ComputerCallOutputItemParam, ComputerScreenshotImage, ComputerScreenshotImageType,
+            CustomToolCallOutput, CustomToolCallOutputOutput,
         };
 
         let req = NvCreateResponse {
@@ -2705,16 +2834,10 @@ mod tests {
                         id: None,
                         status: None,
                     })),
-                    InputItem::Item(Item::ComputerCallOutput(ComputerCallOutputItemParam {
-                        call_id: "cc1".into(),
-                        output: ComputerScreenshotImage {
-                            r#type: ComputerScreenshotImageType::ComputerScreenshot,
-                            image_url: None,
-                            file_id: None,
-                        },
-                        acknowledged_safety_checks: None,
+                    InputItem::Item(Item::CustomToolCallOutput(CustomToolCallOutput {
+                        call_id: "custom1".into(),
+                        output: CustomToolCallOutputOutput::Text("unsupported result".into()),
                         id: None,
-                        status: None,
                     })),
                     InputItem::Item(Item::FunctionCall(FunctionToolCall {
                         arguments: "{}".into(),

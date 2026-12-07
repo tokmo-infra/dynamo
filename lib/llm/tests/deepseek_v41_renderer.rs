@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use dynamo_llm::protocols::openai::chat_completions::NvCreateChatCompletionRequest;
+use dynamo_llm::protocols::openai::responses::NvCreateResponse;
 use dynamo_renderer::{OAIPromptFormatter, deepseek::v41::DeepSeekV41Formatter};
 use serde_json::{Value, json};
 
@@ -15,6 +16,29 @@ fn render(fields: Value) -> anyhow::Result<String> {
     let mut request: NvCreateChatCompletionRequest = serde_json::from_value(payload)?;
     request.normalize_reasoning_template_args()?;
     DeepSeekV41Formatter.render(&request)
+}
+
+#[test]
+fn restored_responses_reasoning_reaches_the_next_turn_prompt() {
+    let restored = "fixture thinking carried into the next turn";
+    for drop_thinking in [true, false] {
+        let request: NvCreateResponse = serde_json::from_value(json!({
+            "model":"deepseek-v4.1", "store":false,
+            "chat_template_kwargs":{"drop_thinking":drop_thinking},
+            "input":[{"role":"user","content":"initial turn"},
+                {"type":"reasoning","id":"rs_fixture","summary":[],"content":[
+                    {"type":"reasoning_text","text":restored}]},
+                {"type":"message","id":"msg_fixture","role":"assistant","status":"completed",
+                    "content":[{"type":"output_text","text":"initial answer","annotations":[]}]},
+                {"role":"user","content":"next turn"}]
+        }))
+        .unwrap();
+        let mut chat = NvCreateChatCompletionRequest::try_from(request).unwrap();
+        chat.normalize_reasoning_template_args().unwrap();
+        let prompt = DeepSeekV41Formatter.render(&chat).unwrap();
+        assert!(prompt.contains("next turn"));
+        assert_eq!(prompt.contains(restored), !drop_thinking);
+    }
 }
 
 #[test]

@@ -7,6 +7,8 @@ use dynamo_protocols::types::responses::{
     InputItem, InputParam, Item, NamespaceToolParamTool, Tool,
 };
 
+use dynamo_protocols::types::{ChatCompletionTool, ChatCompletionToolChoiceOption};
+
 use super::ResponsesConversionError;
 
 /// Reversible, request-local names for function tools sent to Chat Completions.
@@ -17,6 +19,7 @@ pub struct ToolNameMap {
     by_identity: HashMap<(Option<String>, String), String>,
     by_alias: HashMap<String, (Option<String>, String)>,
     available: BTreeSet<(Option<String>, String)>,
+    output_names: Option<HashSet<String>>,
 }
 
 impl ToolNameMap {
@@ -88,6 +91,31 @@ impl ToolNameMap {
             result.by_alias.insert(alias, identity.clone());
         }
         result
+    }
+
+    /// Restrict output after history and the caller's choice have narrowed the
+    /// actual backend tool set. Historical identities alone are never eligible.
+    pub(super) fn restrict_output_to(
+        &mut self,
+        tools: &[ChatCompletionTool],
+        choice: Option<&ChatCompletionToolChoiceOption>,
+    ) {
+        self.output_names = Some(match choice {
+            Some(ChatCompletionToolChoiceOption::None) => HashSet::new(),
+            Some(ChatCompletionToolChoiceOption::Named(named)) => tools
+                .iter()
+                .filter(|tool| tool.function.name == named.function.name)
+                .map(|tool| tool.function.name.clone())
+                .collect(),
+            _ => tools
+                .iter()
+                .map(|tool| tool.function.name.clone())
+                .collect(),
+        });
+    }
+
+    pub(super) fn output_names(&self) -> Option<&HashSet<String>> {
+        self.output_names.as_ref()
     }
 
     /// Return the backend alias, preserving the bare name for unknown identities.

@@ -209,6 +209,7 @@ mod tests {
             chat_template_args: None,
             thinking_token_budget: None,
             stop: None,
+            ..Default::default()
         }
     }
 
@@ -223,6 +224,7 @@ mod tests {
             chat_template_args: None,
             thinking_token_budget: None,
             stop: None,
+            ..Default::default()
         }
     }
 
