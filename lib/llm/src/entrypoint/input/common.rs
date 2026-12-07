@@ -455,7 +455,8 @@ where
     let preprocessor =
         OpenAIPreprocessor::new_with_parts(card.clone(), formatter, tokenizer.clone())?
             .into_operator();
-    let backend = Backend::from_tokenizer(tokenizer).into_operator();
+    let backend =
+        Backend::with_partial_token_bytes(tokenizer, card.partial_token_bytes()).into_operator();
     let engine = ServiceBackend::from_engine(engine);
 
     Ok(frontend
@@ -490,7 +491,9 @@ impl PreprocessedRouting {
     {
         let frontend = SegmentSource::<SingleIn<Req>, ManyOut<Annotated<Resp>>>::new();
         let preprocessor_op = preprocessor.into_operator();
-        let token_backend = Backend::from_tokenizer(tokenizer).into_operator();
+        let token_backend =
+            Backend::with_partial_token_bytes(tokenizer, card.partial_token_bytes())
+                .into_operator();
         let migration = Migration::from_mdc(card, migration_limit, migration_max_seq_len, metrics)
             .into_operator_for::<BackendOutput>();
         let prefill_op = self.prefill_router.into_operator();

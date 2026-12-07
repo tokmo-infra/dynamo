@@ -96,6 +96,17 @@ impl DeltaGenerator {
         logprobs: Option<common::llm_backend::LogProbs>,
         top_logprobs: Option<common::llm_backend::TopLogprobs>,
     ) -> Option<dynamo_protocols::types::ChatChoiceLogprobs> {
+        self.create_logprobs_with_bytes(tokens, token_ids, logprobs, top_logprobs, None)
+    }
+
+    fn create_logprobs_with_bytes(
+        &self,
+        tokens: Vec<common::llm_backend::TokenType>,
+        token_ids: &[TokenIdType],
+        logprobs: Option<common::llm_backend::LogProbs>,
+        top_logprobs: Option<common::llm_backend::TopLogprobs>,
+        sampled_bytes: Option<&[Option<Vec<u8>>]>,
+    ) -> Option<dynamo_protocols::types::ChatChoiceLogprobs> {
         if !self.state.options().enable_logprobs || logprobs.is_none() {
             return None;
         }
@@ -122,8 +133,15 @@ impl DeltaGenerator {
                     .and_then(|positions| positions.get(index))
                     .map(Vec::as_slice)
                     .unwrap_or_default();
+                let raw = (!return_as_ids)
+                    .then_some(sampled_bytes)
+                    .flatten()
+                    .and_then(|bytes| bytes.get(index))
+                    .and_then(Option::as_deref);
                 let token_str = if return_as_ids {
                     format!("token_id:{}", tid)
+                } else if let Some(bytes) = raw {
+                    String::from_utf8_lossy(bytes).into_owned()
                 } else {
                     t.clone()
                 };
@@ -132,13 +150,15 @@ impl DeltaGenerator {
                 let converted = if self.suppress_top_logprobs {
                     Vec::new()
                 } else {
-                    convert_backend_top_logprobs(top_lps, t, *tid, lp, return_as_ids)
+                    convert_backend_top_logprobs(top_lps, &token_str, *tid, lp, return_as_ids)
                 };
                 dynamo_protocols::types::ChatCompletionTokenLogprob {
                     token: token_str.clone(),
                     logprob: lp,
                     token_id: Some(*tid),
-                    bytes: token_to_utf8_bytes(&token_str),
+                    bytes: raw
+                        .map(|bytes| bytes.to_vec())
+                        .or_else(|| token_to_utf8_bytes(&token_str)),
                     top_logprobs: converted,
                 }
             })
@@ -259,11 +279,16 @@ impl crate::protocols::openai::DeltaGeneratorExt<NvCreateChatCompletionStreamRes
     ) -> anyhow::Result<NvCreateChatCompletionStreamResponse> {
         self.state.update_usage_from_backend_output(&delta);
 
-        let logprobs = self.create_logprobs(
+        let pending_bytes = delta
+            .sampled_token_bytes
+            .as_deref()
+            .is_some_and(|bytes| !bytes.is_empty() && bytes.iter().all(Option::is_some));
+        let logprobs = self.create_logprobs_with_bytes(
             delta.tokens,
             &delta.token_ids,
             delta.log_probs,
             delta.top_logprobs,
+            delta.sampled_token_bytes.as_deref(),
         );
 
         // Map backend finish reasons to OpenAI's finish reasons.
@@ -288,7 +313,12 @@ impl crate::protocols::openai::DeltaGeneratorExt<NvCreateChatCompletionStreamRes
 
         // Create the streaming response.
         let index = delta.index.unwrap_or(0);
-        let mut stream_response = self.create_choice(index, delta.text, finish_reason, logprobs);
+        // An explicit empty text delta distinguishes known tokenizer holdback
+        // from an unrelated control frame.
+        let text = delta
+            .text
+            .or_else(|| (pending_bytes && logprobs.is_some()).then(String::new));
+        let mut stream_response = self.create_choice(index, text, finish_reason, logprobs);
 
         // Record finish for timing/ITL accounting even when timing is not returned to the client.
         // Kept at call site because it's a side effect on the tracker — not a gating decision.
@@ -473,6 +503,7 @@ mod tests {
 
     fn final_backend_output() -> BackendOutput {
         BackendOutput {
+            sampled_token_bytes: None,
             token_ids: vec![1],
             tokens: vec![Some("hello".to_string())],
             text: Some("hello".to_string()),
@@ -798,6 +829,7 @@ mod tests {
     fn make_backend_output_with_engine_data() -> crate::protocols::common::llm_backend::BackendOutput
     {
         crate::protocols::common::llm_backend::BackendOutput {
+            sampled_token_bytes: None,
             token_ids: vec![42],
             tokens: vec![Some("hello".to_string())],
             text: Some("hello".to_string()),
@@ -1147,6 +1179,7 @@ mod tests {
         let mut generator = request.response_generator("req-engine-4".to_string());
 
         let backend_output = crate::protocols::common::llm_backend::BackendOutput {
+            sampled_token_bytes: None,
             token_ids: vec![42],
             tokens: vec![Some("hello".to_string())],
             text: Some("hello".to_string()),

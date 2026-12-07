@@ -109,7 +109,8 @@ impl SampledTextAlignment {
             if terminal || tokens.is_empty() {
                 return None;
             }
-            let mut bytes = [0; 3];
+            // A byte-level token may contain valid UTF-8 before its incomplete suffix.
+            let mut bytes = [0; 256];
             let mut len = 0;
             for token in prefix.iter().chain(tokens) {
                 let chunk = sampled_bytes(token);
@@ -120,9 +121,7 @@ impl SampledTextAlignment {
                 bytes[len..len + chunk.len()].copy_from_slice(chunk);
                 len += chunk.len();
             }
-            if std::str::from_utf8(&bytes[..len])
-                .is_err_and(|e| e.valid_up_to() == 0 && e.error_len().is_none())
-            {
+            if std::str::from_utf8(&bytes[..len]).is_err_and(|e| e.error_len().is_none()) {
                 prefix.extend_from_slice(tokens);
                 self.0 = prefix;
             }

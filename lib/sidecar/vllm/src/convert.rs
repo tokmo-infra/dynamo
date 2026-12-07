@@ -93,6 +93,8 @@ pub(crate) fn build_generate_request(
 ) -> Result<pb::GenerateRequest, DynamoError> {
     let request = normalize_response_options(request)?;
     validate_request(&request, mode)?;
+    // Leave vLLM detokenization enabled for ordinary stop-string matching, even
+    // when ResponseState hands token IDs to the frontend decoder for scores.
     let output_text = !requires_frontend_decode(&request);
     validate_multimodal_cache_uuids(&request)?;
     // Legacy envelopes may only carry controls preserved by the typed request.
@@ -1494,7 +1496,10 @@ impl ResponseState {
             prompt_info: None,
             // Native text excludes terminal stop tokens, but token IDs retain
             // them. Use Dynamo's existing decoder when a parser needs one.
-            use_native_text: !requires_frontend_decode(request),
+            // The decoder also supplies the per-token text needed for logprobs,
+            // including selected-token-only requests (Some(0)).
+            use_native_text: request.output_options.logprobs.is_none()
+                && !requires_frontend_decode(request),
             report_partial_usage: request.output_options.require_terminal == Some(true)
                 || request
                     .stop_conditions

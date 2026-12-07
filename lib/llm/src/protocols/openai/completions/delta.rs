@@ -355,6 +355,7 @@ mod tests {
 
     fn final_backend_output() -> BackendOutput {
         BackendOutput {
+            sampled_token_bytes: None,
             token_ids: vec![1],
             tokens: vec![Some("hello".to_string())],
             text: Some("hello".to_string()),
@@ -414,6 +415,7 @@ mod tests {
 
     fn make_backend_output_with_engine_data() -> BackendOutput {
         BackendOutput {
+            sampled_token_bytes: None,
             token_ids: vec![42],
             tokens: vec![Some("hello".to_string())],
             text: Some("hello".to_string()),
@@ -829,6 +831,7 @@ mod tests {
         let mut generator = request.response_generator("req-engine-4".to_string());
 
         let backend_output = BackendOutput {
+            sampled_token_bytes: None,
             token_ids: vec![42],
             tokens: vec![Some("hello".to_string())],
             text: Some("hello".to_string()),

@@ -202,6 +202,47 @@ fn extract_hf_special_tokens(hf: &HfTokenizer) -> Vec<String> {
 
 /// Exclusive bound for client token ids: the largest id plus one, added tokens
 /// included. Ids can have gaps, so the token count is not a bound.
+/// Exact bytes for ByteLevel vocabulary pieces that cannot be represented by
+/// the incremental tokenizer's per-token UTF-8 strings.
+pub(crate) fn partial_byte_level_tokens(
+    hf: &HfTokenizer,
+) -> Option<Arc<std::collections::HashMap<TokenIdType, Vec<u8>>>> {
+    use tokenizers::decoders::DecoderWrapper;
+    if !matches!(hf.get_decoder(), Some(DecoderWrapper::ByteLevel(_))) {
+        return None;
+    }
+    let is_direct = |byte: u8| matches!(byte, b'!'..=b'~' | 0xA1..=0xAC | 0xAE..=0xFF);
+    let mut inverse = [None; 324];
+    let mut next = 256;
+    for byte in 0..=255u8 {
+        let code = if is_direct(byte) {
+            usize::from(byte)
+        } else {
+            let code = next;
+            next += 1;
+            code
+        };
+        inverse[code] = Some(byte);
+    }
+    // Added tokens are literals or structural markers, not BPE byte pieces.
+    let added = hf.get_added_tokens_decoder();
+    let partial = hf
+        .get_vocab(false)
+        .into_iter()
+        .filter_map(|(piece, id)| {
+            if added.contains_key(&id) {
+                return None;
+            }
+            let bytes = piece
+                .chars()
+                .map(|ch| inverse.get(ch as usize).copied().flatten())
+                .collect::<Option<Vec<_>>>()?;
+            std::str::from_utf8(&bytes).is_err().then_some((id, bytes))
+        })
+        .collect();
+    Some(Arc::new(partial))
+}
+
 fn hf_token_id_bound(hf: &HfTokenizer) -> Option<usize> {
     hf.get_vocab(true)
         .into_values()
@@ -1055,6 +1096,9 @@ pub struct ModelDeploymentCard {
     /// Set when this card loads its tokenizer. See `hf_token_id_bound`.
     #[serde(skip, default)]
     tokenizer_id_bound: OnceLock<Option<usize>>,
+    #[serde(skip)]
+    #[builder(default, setter(skip))]
+    partial_token_bytes: OnceLock<Option<Arc<std::collections::HashMap<TokenIdType, Vec<u8>>>>>,
 }
 
 /// LoRA adapter information for routing decisions
@@ -1359,6 +1403,12 @@ impl ModelDeploymentCard {
         self.tokenizer_id_bound.get().copied()
     }
 
+    pub(crate) fn partial_token_bytes(
+        &self,
+    ) -> Option<Arc<std::collections::HashMap<TokenIdType, Vec<u8>>>> {
+        self.partial_token_bytes.get().cloned().flatten()
+    }
+
     pub(crate) fn embedding_tokenizer_with_options(
         &self,
         options: crate::tokenizers::TokenizerOptions,
@@ -1418,6 +1468,8 @@ impl ModelDeploymentCard {
                 }
                 self.tokenizer_id_bound
                     .get_or_init(|| hf_token_id_bound(&hf));
+                self.partial_token_bytes
+                    .get_or_init(|| partial_byte_level_tokens(&hf));
 
                 // Disable any truncation baked into `tokenizer.json`: the HF
                 // `tokenizers` crate honors it on `encode()`, silently clipping every
@@ -2001,6 +2053,7 @@ impl ModelDeploymentCard {
             extra_files: Vec::new(),
             checksum: OnceLock::new(),
             tokenizer_id_bound: OnceLock::new(),
+            partial_token_bytes: OnceLock::new(),
         })
     }
 }

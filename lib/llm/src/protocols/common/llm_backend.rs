@@ -96,6 +96,10 @@ pub struct BackendOutput {
     /// Optional log probabilities
     pub log_probs: Option<LogProbs>,
 
+    /// Exact bytes of sampled pieces that the UTF-8 detokenizer may buffer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampled_token_bytes: Option<Vec<Option<Vec<u8>>>>,
+
     pub top_logprobs: Option<TopLogprobs>,
 
     // TODO: Enrich this with more information as can apply our first-level postprocessing

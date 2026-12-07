@@ -4816,6 +4816,7 @@ mod tests {
             finish_reason: Option<FinishReason>,
         ) -> BackendOutput {
             BackendOutput {
+                sampled_token_bytes: None,
                 token_ids,
                 tokens: vec![],
                 text: Some(text.to_string()),

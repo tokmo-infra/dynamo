@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use dynamo_backend_common::{
     BackendError, DisaggregationMode, ErrorType, FinishReason, GenerateContext, LLMEngine,
     MultimodalData, OutputOptions, PrefillResult, PreprocessedRequest, RlAdminBaseUrl,
-    RlWorkerMetadata,
+    RlWorkerMetadata, StopReason,
 };
 use dynamo_llm::model_card::ModelDeploymentCard;
 use dynamo_runtime::discovery::{DiscoveryInstance, DiscoveryQuery, DiscoverySpec};
@@ -998,6 +998,113 @@ async fn generation_preserves_empty_engine_text_while_stop_text_is_buffered() {
 }
 
 #[tokio::test]
+async fn scored_generation_hands_token_ids_to_frontend_decoder() {
+    for count in [None, Some(0), Some(1), Some(20)] {
+        let native_text = ["", " trimmed text"];
+        let selected_logprobs = [-0.25, -0.5];
+        let outputs = [42, 43]
+            .into_iter()
+            .zip(native_text)
+            .enumerate()
+            .map(|(index, (token_id, text))| {
+                let mut output = sequence_response(index == 1, count.is_some(), None)
+                    .outputs
+                    .unwrap();
+                output.token_ids = vec![token_id];
+                output.text = text.to_string();
+                if let Some(k) = count {
+                    // The sampled token is outside the requested top K.
+                    output.logprobs[0] = selected_logprobs[index];
+                    output.ranks[0] = k + 1;
+                    output.candidate_tokens[0].tokens = (1..=k)
+                        .map(|rank| pb::candidate_token_info::TokenInfo {
+                            id: 100 + rank,
+                            logprob: -0.125,
+                            rank,
+                        })
+                        .collect();
+                }
+                if let Some(finish) = output.finish_info.as_mut() {
+                    finish.num_output_tokens = 2;
+                    finish.stop_reason =
+                        Some(pb::finish_info::StopReason::StopString("STOP".to_string()));
+                }
+                output
+            })
+            .collect();
+        let server = FakeServer::start(FakeVllm {
+            sequence_outputs: Some(outputs),
+            ..Default::default()
+        })
+        .await;
+
+        for mode in [DisaggregationMode::Aggregated, DisaggregationMode::Decode] {
+            let engine = engine(&server.endpoint, mode, 1, model_info());
+            engine.start(0).await.expect("start");
+            let mut request = minimal_request();
+            if mode.is_decode() {
+                request.prefill_result = decode_request().prefill_result;
+            }
+            request.stop_conditions.stop = Some(vec!["STOP".to_string()]);
+            request.output_options.logprobs = count;
+
+            let outputs = collect(&engine, request).await;
+            assert_eq!(outputs.len(), 2);
+            for (index, output) in outputs.iter().enumerate() {
+                let id = 42 + index as u32;
+                assert_eq!(output.token_ids, [id]);
+                assert_eq!(
+                    output.text.as_deref(),
+                    count.is_none().then_some(native_text[index]),
+                    "{mode}, K={count:?}"
+                );
+                let expected_logprobs = [f64::from(selected_logprobs[index])];
+                assert_eq!(
+                    output.log_probs.as_deref(),
+                    count.map(|_| expected_logprobs.as_slice())
+                );
+                if let Some(k) = count.filter(|&k| k > 0) {
+                    let rows = output.top_logprobs.as_ref().expect("top logprobs");
+                    assert_eq!(rows.len(), 1);
+                    assert_eq!(rows[0][0].logprob, expected_logprobs[0]);
+                    let ids = rows[0].iter().map(|entry| entry.token_id);
+                    assert!(ids.eq(std::iter::once(id).chain(101..=100 + k)));
+                } else {
+                    assert!(output.top_logprobs.is_none());
+                }
+            }
+            assert_eq!(outputs[1].finish_reason, Some(FinishReason::Stop));
+            assert_eq!(
+                outputs[1].stop_reason,
+                Some(StopReason::String("STOP".into()))
+            );
+
+            let sent = server
+                .service
+                .requests
+                .lock()
+                .await
+                .pop()
+                .expect("RPC request");
+            let response = sent.response.unwrap();
+            assert_eq!(response.output_text, Some(true));
+            assert!(response.output_token_ids);
+            assert_eq!(response.output_logprobs, count.is_some());
+            assert_eq!(
+                response
+                    .output_candidates
+                    .and_then(|candidates| candidates.select),
+                count.map(pb::candidate_tokens::Select::TopN)
+            );
+            let stopping = sent.stopping.unwrap();
+            assert_eq!(stopping.stop_strings, ["STOP"]);
+            assert!(!stopping.include_stop_strings);
+            engine.cleanup().await.expect("cleanup");
+        }
+    }
+}
+
+#[tokio::test]
 async fn aggregated_generation_converts_request_stream_and_usage() {
     let server = FakeServer::start(FakeVllm::default()).await;
     let (engine, worker) = engine_from_args(&server.endpoint).await;
@@ -1063,7 +1170,7 @@ async fn aggregated_generation_converts_request_stream_and_usage() {
     assert_eq!(outputs.len(), 1);
     let terminal = &outputs[0];
     assert_eq!(terminal.token_ids, [42]);
-    assert_eq!(terminal.text.as_deref(), Some(" token"));
+    assert!(terminal.text.is_none());
     assert_eq!(terminal.finish_reason, Some(FinishReason::Stop));
     assert_eq!(terminal.log_probs.as_deref(), Some(&[-0.25][..]));
     assert_eq!(terminal.top_logprobs.as_ref().unwrap()[0].len(), 2);

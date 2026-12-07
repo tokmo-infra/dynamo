@@ -61,6 +61,7 @@ pub type ExecutionContext = ServerStreamingEngine<PreprocessedRequest, Execution
 pub struct Backend {
     pub tokenizer: Option<Tokenizer>, // Handles token encoding/decoding
     validate_engine_decode: bool,     // Enable validation of engine decoding
+    partial_token_bytes: Option<Arc<HashMap<TokenIdType, Vec<u8>>>>,
 }
 
 /// Internal state for managing token decoding and stream processing
@@ -158,20 +159,29 @@ impl DecoderParams {
 
 impl Backend {
     pub fn from_tokenizer(tokenizer: Tokenizer) -> Arc<Self> {
+        Self::with_partial_token_bytes(tokenizer, None)
+    }
+
+    pub(crate) fn with_partial_token_bytes(
+        tokenizer: Tokenizer,
+        partial_token_bytes: Option<Arc<HashMap<TokenIdType, Vec<u8>>>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             tokenizer: Some(tokenizer),
             validate_engine_decode: false,
+            partial_token_bytes,
         })
     }
 
     pub fn from_mdc(mdc: &ModelDeploymentCard) -> Arc<Self> {
         match mdc.tokenizer() {
-            Ok(tokenizer) => Self::from_tokenizer(tokenizer),
+            Ok(tokenizer) => Self::with_partial_token_bytes(tokenizer, mdc.partial_token_bytes()),
             Err(err) => {
                 tracing::warn!(%err, "error loading tokenizer from ModelDeploymentCard");
                 Arc::new(Self {
                     tokenizer: None,
                     validate_engine_decode: false,
+                    partial_token_bytes: None,
                 })
             }
         }
@@ -446,6 +456,7 @@ impl
                         && let Some(flushed) = decoder.flush_jailed()
                     {
                         result.text.get_or_insert_with(String::new).push_str(&flushed);
+                        result.scores_unaligned = true;
                     }
 
                     // NOTE: the `finish_reason` is computed from the generated `token_ids` alone.
@@ -563,6 +574,12 @@ impl
                         }
                     }
                     data.tokens = Some(tokens);
+                    if result.scores_unaligned {
+                        // Stop holdback can release bytes sampled in another frame, even
+                        // when their spelling coincides with the current sampled token.
+                        data.log_probs = None;
+                        data.top_logprobs = None;
+                    }
                     // Snapshot of whatever this choice's decoder is still withholding as a
                     // possible hidden-stop-sequence prefix after this step -- `None` once
                     // resolved (matched, ruled out, or flushed). Carried so a migration
@@ -621,9 +638,31 @@ impl
 
         // convert stream of processed Annotated<LLMEngineOutput> to Annotated<BackendOutput>
         //let mdcsum = self.mdcsum.clone();
+        let partial_token_bytes = self.partial_token_bytes.clone();
         let stream = processed_stream.map(move |output| {
-            output.map_data(|data| {
+            output.map_data(|mut data| {
+                let sampled_token_bytes = partial_token_bytes
+                    .as_ref()
+                    .filter(|_| data.log_probs.is_some())
+                    .and_then(|lookup| {
+                        let bytes: Vec<_> = data
+                            .token_ids
+                            .iter()
+                            .map(|id| lookup.get(id).cloned())
+                            .collect();
+                        bytes.iter().any(Option::is_some).then_some(bytes)
+                    });
+                if let (Some(lookup), Some(positions)) =
+                    (&partial_token_bytes, &mut data.top_logprobs)
+                {
+                    for candidate in positions.iter_mut().flatten() {
+                        if let Some(bytes) = lookup.get(&candidate.token_id) {
+                            candidate.bytes = Some(bytes.clone());
+                        }
+                    }
+                }
                 Ok(BackendOutput {
+                    sampled_token_bytes,
                     token_ids: data.token_ids,
                     tokens: data.tokens.unwrap_or_default(),
                     text: data.text,
@@ -799,6 +838,7 @@ pub struct SeqResult {
     pub tokens: Vec<Option<String>>,       // Individual decoded tokens
     pub text: Option<String>,              // Combined decoded text
     pub stop_trigger: Option<StopTrigger>, // Reason for stopping generation, if any
+    scores_unaligned: bool,
 }
 
 #[allow(dead_code)]
@@ -1122,8 +1162,10 @@ impl Decoder {
     pub fn process_token_ids(&mut self, token_ids: &[TokenIdType]) -> Result<SeqResult> {
         let mut text: Option<String> = None;
         let mut tokens = Vec::with_capacity(token_ids.len());
+        let mut scores_unaligned = false;
 
         for token_id in token_ids {
+            let was_jailed = self.jailed_bytes != 0;
             let StepResult {
                 token,
                 released_text,
@@ -1138,6 +1180,7 @@ impl Decoder {
                 text.get_or_insert_with(|| String::with_capacity(token_ids.len()))
                     .push_str(released_text);
             }
+            scores_unaligned |= was_jailed || self.jailed_bytes != 0 || token != released_text;
             tokens.push(token);
 
             if let Some(stop_trigger) = stop_trigger {
@@ -1145,6 +1188,7 @@ impl Decoder {
                     tokens,
                     text,
                     stop_trigger: Some(stop_trigger),
+                    scores_unaligned,
                 });
             }
         }
@@ -1153,6 +1197,7 @@ impl Decoder {
             tokens,
             text,
             stop_trigger: None,
+            scores_unaligned,
         })
     }
 
@@ -1465,6 +1510,133 @@ mod tests {
     #[tokio::test]
     async fn test_sglang_top_logprobs_are_decoded_before_engine_text_fast_path() {
         assert_sglang_top_logprobs_are_decoded_in_openai_response(true).await;
+    }
+
+    #[tokio::test]
+    async fn scored_tokens_follow_actual_utf8_and_stop_release_positions() {
+        use crate::protocols::openai::chat_completions::unified_parser::{
+            DEEPSEEK_V41_UNIFIED_FAMILY, apply_stream,
+        };
+        use dynamo_parsers_v2::UnifiedParserStartingState;
+        use dynamo_protocols::types::ChatCompletionMessageContent;
+
+        // ByteLevel pieces at the same IDs as the DS4.1 tokenizer, plus
+        // simple tokens for a repeated-byte hidden stop.
+        let hf = ::tokenizers::Tokenizer::from_bytes(serde_json::to_vec(&serde_json::json!({
+            "version": "1.0", "added_tokens": [],
+            "decoder": {"type": "ByteLevel", "add_prefix_space":true, "trim_offsets":true, "use_regex":true},
+            "model": {"type": "BPE", "vocab":{"ä":163,"¸":119,"Ń":258,"a":1,"b":2,"c":3}, "merges": []}
+        })).unwrap()).unwrap();
+        let partial = crate::model_card::partial_byte_level_tokens(&hf).unwrap();
+        assert_eq!(partial.get(&163).map(Vec::as_slice), Some(&[0xe4][..]));
+        assert_eq!(partial.get(&119).map(Vec::as_slice), Some(&[0xb8][..]));
+        assert_eq!(partial.get(&258).map(Vec::as_slice), Some(&[0xad][..]));
+        let tokenizer = Tokenizer::from(Arc::new(
+            crate::tokenizers::hf::HuggingFaceTokenizer::from_tokenizer(hf),
+        ));
+        let backend = Backend::with_partial_token_bytes(tokenizer, Some(partial));
+        for (groups, stop, expected_text, expected_scores) in [
+            (
+                vec![vec![163], vec![119], vec![258]],
+                None,
+                "中",
+                vec![(163, -0.125), (119, -0.25), (258, -0.375)],
+            ),
+            (
+                vec![vec![163, 119, 258]],
+                None,
+                "中",
+                vec![(163, -0.125), (119, -0.25), (258, -0.375)],
+            ),
+            (
+                vec![vec![3], vec![1], vec![1], vec![2]],
+                Some("ab"),
+                "ca",
+                vec![(3, -0.125)],
+            ),
+        ] {
+            let request = PreprocessedRequest::builder()
+                .model("ds41-cpu".into())
+                .token_ids(vec![])
+                .stop_conditions(StopConditions {
+                    stop: stop.map(|s| vec![s.into()]),
+                    ..Default::default()
+                })
+                .sampling_options(SamplingOptions::default())
+                .output_options(OutputOptions {
+                    logprobs: Some(0),
+                    ..Default::default()
+                })
+                .build()
+                .unwrap();
+            let mut position = 0;
+            let last = groups.len() - 1;
+            let outputs = groups
+                .into_iter()
+                .enumerate()
+                .map(|(i, token_ids)| {
+                    let log_probs = token_ids
+                        .iter()
+                        .map(|_| {
+                            position += 1;
+                            -0.125 * f64::from(position)
+                        })
+                        .collect();
+                    LLMEngineOutput {
+                        token_ids,
+                        log_probs: Some(log_probs),
+                        finish_reason: (i == last).then_some(FinishReason::Length),
+                        ..Default::default()
+                    }
+                })
+                .collect();
+            let engine: ServerStreamingEngine<PreprocessedRequest, Annotated<LLMEngineOutput>> =
+                Arc::new(SyntheticSglangStopEngine {
+                    outputs: Some(outputs),
+                });
+            let stream = Operator::generate(backend.as_ref(), SingleIn::new(request), engine)
+                .await
+                .unwrap();
+            let options = DeltaGeneratorOptions::new(None, None, true, None);
+            let mut generator = DeltaGenerator::new("ds41-cpu".into(), options, "cpu".into());
+            let stream = stream.map(move |chunk| {
+                chunk.map_data(|data| {
+                    generator
+                        .choice_from_postprocessor(data)
+                        .map_err(|e| e.to_string())
+                })
+            });
+            let chunks = apply_stream(
+                stream,
+                None,
+                None,
+                false,
+                UnifiedParserStartingState::Response,
+                DEEPSEEK_V41_UNIFIED_FAMILY,
+            )
+            .collect::<Vec<_>>()
+            .await;
+            let mut text = String::new();
+            let mut scores = Vec::new();
+            for choice in chunks
+                .into_iter()
+                .filter_map(|chunk| chunk.data)
+                .flat_map(|chunk| chunk.inner.choices)
+            {
+                if let Some(ChatCompletionMessageContent::Text(content)) = choice.delta.content {
+                    text.push_str(&content);
+                }
+                if let Some(tokens) = choice.logprobs.and_then(|logs| logs.content) {
+                    scores.extend(
+                        tokens
+                            .into_iter()
+                            .map(|sample| (sample.token_id.unwrap(), sample.logprob)),
+                    );
+                }
+            }
+            assert_eq!(text, expected_text);
+            assert_eq!(scores, expected_scores);
+        }
     }
 
     #[tokio::test]

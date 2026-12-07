@@ -101,6 +101,7 @@ fn chat_request() -> NvCreateChatCompletionRequest {
 fn backend_outputs(count: usize) -> Vec<BackendOutput> {
     (0..count)
         .map(|index| BackendOutput {
+            sampled_token_bytes: None,
             token_ids: vec![index as u32],
             tokens: vec![Some("x".to_string())],
             text: Some("x".to_string()),
