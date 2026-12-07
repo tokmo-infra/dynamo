@@ -27,6 +27,7 @@ use axum::{
 use dynamo_runtime::error::{DynamoError, ErrorClass};
 use dynamo_runtime::pipeline::{AsyncEngineContextProvider, Context};
 use futures::StreamExt;
+use serde::Deserialize;
 use tracing::Instrument;
 
 use super::{
@@ -46,7 +47,9 @@ use crate::protocols::anthropic::stream_converter::AnthropicStreamConverter;
 use crate::protocols::anthropic::types::{
     AnthropicContentBlock, AnthropicCountTokensRequest, AnthropicCountTokensResponse,
     AnthropicCreateMessageRequest, AnthropicErrorBody, AnthropicErrorResponse, AnthropicMessage,
-    AnthropicMessageContent, AnthropicTool, SystemContent, chat_completion_to_anthropic_response,
+    AnthropicMessageContent, AnthropicResponseContentBlock, AnthropicRole, AnthropicStopReason,
+    AnthropicTool, AnthropicToolChoice, SystemContent, ToolResultContent, ToolResultContentBlock,
+    chat_completion_to_anthropic_response,
 };
 use crate::protocols::common::extensions::{
     AGENT_CONTEXT_CONTEXT_KEY, SESSION_AFFINITY_CONTEXT_KEY, agent_context_from_headers,
@@ -336,10 +339,32 @@ fn validate_anthropic_messages(
     Ok(())
 }
 
-fn validate_anthropic_tools(
-    tools: Option<&[AnthropicTool]>,
-) -> Result<(), AnthropicRequestValidationError> {
-    for (tool_index, tool) in tools.unwrap_or_default().iter().enumerate() {
+// The shared dynamo-protocols type does not capture defer_loading. Keep the
+// field at the Messages HTTP boundary, where it controls tool visibility.
+#[derive(Deserialize)]
+struct AnthropicMessagesBody {
+    tools: Option<Vec<AnthropicToolDefinition>>,
+    #[serde(flatten)]
+    request: AnthropicCreateMessageRequest,
+}
+
+#[derive(Deserialize)]
+struct AnthropicToolDefinition {
+    #[serde(default)]
+    defer_loading: bool,
+    #[serde(flatten)]
+    tool: AnthropicTool,
+}
+
+fn resolve_anthropic_tools(
+    definitions: Option<Vec<AnthropicToolDefinition>>,
+    request: &mut AnthropicCreateMessageRequest,
+) -> Result<HashSet<String>, AnthropicRequestValidationError> {
+    let tools = definitions.as_deref().unwrap_or_default();
+    let has_deferred_tools = tools.iter().any(|definition| definition.defer_loading);
+    let mut names = HashSet::new();
+    for (tool_index, definition) in tools.iter().enumerate() {
+        let tool = &definition.tool;
         match tool.tool_type.as_deref() {
             Some("") => {
                 return Err(AnthropicRequestValidationError::InvalidArgument(format!(
@@ -359,15 +384,103 @@ fn validate_anthropic_tools(
                 )));
             }
         }
+        if definition.defer_loading && tool.cache_control.is_some() {
+            return Err(AnthropicRequestValidationError::InvalidArgument(format!(
+                "tools[{tool_index}].cache_control: cannot be set on a deferred tool"
+            )));
+        }
+        if !names.insert(tool.name.as_str()) && has_deferred_tools {
+            return Err(AnthropicRequestValidationError::InvalidArgument(format!(
+                "tools[{tool_index}].name: tool names must be unique when using defer_loading"
+            )));
+        }
     }
-    Ok(())
+    if has_deferred_tools && tools.iter().all(|definition| definition.defer_loading) {
+        return Err(AnthropicRequestValidationError::InvalidArgument(
+            "tools: at least one tool must be available without defer_loading".into(),
+        ));
+    }
+
+    // Client-side search returns tool references in user tool_result content.
+    // Match against this request's definitions; promote only the referenced
+    // tools. Chat's tool-result format cannot carry a native reference block.
+    let mut referenced = HashSet::new();
+    for message in &mut request.messages {
+        let (AnthropicRole::User, AnthropicMessageContent::Blocks { content }) =
+            (&message.role, &mut message.content)
+        else {
+            continue;
+        };
+        for block in content {
+            let AnthropicContentBlock::ToolResult {
+                content: Some(ToolResultContent::Blocks(parts)),
+                is_error,
+                ..
+            } = block
+            else {
+                continue;
+            };
+            for part in parts {
+                if let ToolResultContentBlock::Other(reference) = part
+                    && reference["type"] == "tool_reference"
+                {
+                    if *is_error == Some(true) {
+                        return Err(AnthropicRequestValidationError::InvalidArgument(
+                            "tool_result: an error result cannot load tool references".into(),
+                        ));
+                    }
+                    let name = reference["tool_name"]
+                        .as_str()
+                        .filter(|name| !name.is_empty())
+                        .ok_or_else(|| {
+                            AnthropicRequestValidationError::InvalidArgument(
+                                "tool_reference.tool_name: must be a non-empty string".into(),
+                            )
+                        })?;
+                    let name = names.get(name).ok_or_else(|| {
+                        AnthropicRequestValidationError::InvalidArgument(format!(
+                            "tool_reference: tool '{name}' is not defined in tools"
+                        ))
+                    })?;
+                    referenced.insert(*name);
+                    *part = ToolResultContentBlock::Text {
+                        text: format!("Available tool: {name}\n"),
+                    };
+                }
+            }
+        }
+    }
+
+    let hidden: HashSet<_> = tools
+        .iter()
+        .filter(|d| d.defer_loading && !referenced.contains(d.tool.name.as_str()))
+        .map(|d| d.tool.name.clone())
+        .collect();
+    if let Some(AnthropicToolChoice::Named(choice)) = &request.tool_choice
+        && hidden.contains(&choice.name)
+    {
+        return Err(AnthropicRequestValidationError::InvalidArgument(format!(
+            "tool_choice: deferred tool '{}' is not available without a tool_reference",
+            choice.name
+        )));
+    }
+    // UnifiedRequest derives cache breakpoints and the canonical chat tools
+    // from this list, so hidden definitions never reach the template or parser.
+    request.tools = definitions.map(|definitions| {
+        definitions
+            .into_iter()
+            .filter(|d| !hidden.contains(&d.tool.name))
+            .map(|d| d.tool)
+            .collect()
+    });
+    Ok(hidden)
 }
 
 /// Top-level HTTP handler for POST /v1/messages.
 async fn handler_anthropic_messages(
     State((state, template)): State<(Arc<service_v2::State>, Option<RequestTemplate>)>,
     headers: HeaderMap,
-    Json(mut request): Json<AnthropicCreateMessageRequest>,
+    Json(AnthropicMessagesBody { mut request, tools }): Json<AnthropicMessagesBody>,
 ) -> Result<Response, Response> {
     let request_id = get_or_create_request_id(&headers);
     let streaming = request.stream;
@@ -388,7 +501,7 @@ async fn handler_anthropic_messages(
         AnthropicHandlerError::from_request_validation(error)
             .into_marked_response(&mut inflight_guard)
     })?;
-    validate_anthropic_tools(request.tools.as_deref()).map_err(|error| {
+    let hidden_tools = resolve_anthropic_tools(tools, &mut request).map_err(|error| {
         AnthropicHandlerError::from_request_validation(error)
             .into_marked_response(&mut inflight_guard)
     })?;
@@ -444,6 +557,7 @@ async fn handler_anthropic_messages(
             template,
             request,
             headers,
+            hidden_tools,
             stream_handle,
             inflight_guard,
         )
@@ -468,6 +582,7 @@ async fn anthropic_messages(
     template: Option<RequestTemplate>,
     mut request: Context<AnthropicCreateMessageRequest>,
     headers: HeaderMap,
+    hidden_tools: HashSet<String>,
     mut stream_handle: ConnectionHandle,
     mut inflight_guard: InflightGuard,
 ) -> Result<Response, Response> {
@@ -771,6 +886,7 @@ async fn anthropic_messages(
             None => AnthropicStreamConverter::new(model_for_resp, estimated_input_tokens),
         };
         converter.set_measured_usage(require_measured_usage);
+        converter.set_hidden_tools(hidden_tools);
 
         let mut http_queue_guard = Some(http_queue_guard);
         let mut engine_stream = engine_stream;
@@ -944,6 +1060,21 @@ async fn anthropic_messages(
             anthropic_ctx.as_ref(),
         );
 
+        if !hidden_tools.is_empty() {
+            // A model may still generate a deferred name even though its schema
+            // was withheld. Do not ask the client to execute that tool.
+            response.content.retain(|block| {
+                !matches!(block, AnthropicResponseContentBlock::ToolUse { name, .. } if hidden_tools.contains(name))
+            });
+            if response.stop_reason == Some(AnthropicStopReason::ToolUse)
+                && !response
+                    .content
+                    .iter()
+                    .any(|block| matches!(block, AnthropicResponseContentBlock::ToolUse { .. }))
+            {
+                response.stop_reason = Some(AnthropicStopReason::EndTurn);
+            }
+        }
         if let Some(usage) = measured_usage {
             response.usage = usage;
         }

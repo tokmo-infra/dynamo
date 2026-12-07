@@ -7,6 +7,8 @@
 //! `message_start` -> `content_block_start` -> N x `content_block_delta` ->
 //! `content_block_stop` -> `message_delta` -> `message_stop`
 
+use std::collections::HashSet;
+
 use axum::response::sse::Event;
 use dynamo_protocols::types::{
     ChatCompletionMessageContent, ChatCompletionMessageToolCallChunk, CompletionUsage,
@@ -46,6 +48,7 @@ pub struct AnthropicStreamConverter {
     require_measured_usage: bool,
     // Tool call tracking
     tool_call_states: Vec<ToolCallState>,
+    hidden_tools: HashSet<String>,
     // Text that arrived after a tool call. Tool blocks stream only once their
     // call is complete, so this text waits and streams in arrival order.
     pending_text: Vec<PendingText>,
@@ -111,6 +114,7 @@ impl AnthropicStreamConverter {
             saw_backend_usage: false,
             require_measured_usage: false,
             tool_call_states: Vec::new(),
+            hidden_tools: HashSet::new(),
             pending_text: Vec::new(),
             tool_blocks_flushed: false,
             tool_flush_requested: false,
@@ -138,6 +142,10 @@ impl AnthropicStreamConverter {
         if enabled {
             self.usage = AnthropicUsage::default();
         }
+    }
+
+    pub(crate) fn set_hidden_tools(&mut self, hidden_tools: HashSet<String>) {
+        self.hidden_tools = hidden_tools;
     }
 
     /// Accumulate one streamed tool-call chunk into per-index state.
@@ -246,7 +254,9 @@ impl AnthropicStreamConverter {
             .tool_call_states
             .iter_mut()
             .enumerate()
-            .filter(|(_, tool_call)| tool_call.is_emit_ready())
+            .filter(|(_, tool_call)| {
+                tool_call.is_emit_ready() && !self.hidden_tools.contains(&tool_call.name)
+            })
             .take(call_limit)
             .filter(|(_, tool_call)| !tool_call.has_emitted && (is_final || tool_call.needs_flush))
         {
