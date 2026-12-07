@@ -90,8 +90,9 @@ fn sampled_bytes(token: &ChatCompletionTokenLogprob) -> &[u8] {
     token.bytes.as_deref().unwrap_or(token.token.as_bytes())
 }
 
-/// Retain only an incomplete UTF-8 scalar from contiguous empty text frames.
-/// Any other channel or rewrite clears the prefix without emitting its scores.
+/// Retain a bounded UTF-8 fragment from contiguous visible frames. The end
+/// of any visible prefix must be a sampled token boundary. A different output
+/// channel or a byte mismatch discards the held scores.
 #[derive(Default)]
 pub(crate) struct SampledTextAlignment(Vec<ChatCompletionTokenLogprob>);
 
@@ -102,38 +103,61 @@ impl SampledTextAlignment {
         scores: Option<&'a ChatChoiceLogprobs>,
         terminal: bool,
     ) -> Option<Cow<'a, [ChatCompletionTokenLogprob]>> {
-        let mut prefix = std::mem::take(&mut self.0);
-        let text = text?;
+        let mut pending = std::mem::take(&mut self.0);
+        let mut remaining = text?.as_bytes();
         let tokens = scores?.content.as_deref()?;
-        if text.is_empty() {
-            if terminal || tokens.is_empty() {
+        let mut count = 0;
+        for token in pending.iter().chain(tokens) {
+            if remaining.is_empty() {
+                break;
+            }
+            let bytes = sampled_bytes(token);
+            if bytes.is_empty() || !token.logprob.is_finite() {
                 return None;
             }
-            // A byte-level token may contain valid UTF-8 before its incomplete suffix.
-            let mut bytes = [0; 256];
-            let mut len = 0;
-            for token in prefix.iter().chain(tokens) {
-                let chunk = sampled_bytes(token);
-                if chunk.is_empty() || !token.logprob.is_finite() || chunk.len() > bytes.len() - len
-                {
-                    return None;
-                }
-                bytes[len..len + chunk.len()].copy_from_slice(chunk);
-                len += chunk.len();
-            }
-            if std::str::from_utf8(&bytes[..len]).is_err_and(|e| e.error_len().is_none()) {
-                prefix.extend_from_slice(tokens);
-                self.0 = prefix;
-            }
+            remaining = remaining.strip_prefix(bytes)?;
+            count += 1;
+        }
+        if !remaining.is_empty() {
             return None;
         }
-        if !prefix.is_empty() && samples_match_text(text, prefix.iter().chain(tokens)) {
-            prefix.extend_from_slice(tokens);
-            Some(Cow::Owned(prefix))
-        } else {
-            samples_match_text(text, tokens.iter()).then_some(Cow::Borrowed(tokens))
+        let held_count = pending.len();
+        let suffix = pending.iter().chain(tokens).skip(count);
+        if suffix.clone().next().is_some() {
+            if terminal || !is_incomplete_utf8_suffix(suffix) {
+                return None;
+            }
+            self.0
+                .extend(pending.iter().chain(tokens).skip(count).cloned());
         }
+        if count == 0 {
+            return None;
+        }
+        if held_count == 0 {
+            return Some(Cow::Borrowed(&tokens[..count]));
+        }
+        pending.truncate(count);
+        pending.extend_from_slice(&tokens[..count.saturating_sub(held_count)]);
+        Some(Cow::Owned(pending))
     }
+}
+
+fn is_incomplete_utf8_suffix<'a>(
+    tokens: impl Iterator<Item = &'a ChatCompletionTokenLogprob>,
+) -> bool {
+    // Bound both the retained bytes and the number of token records. A token
+    // can include a valid prefix before the incomplete scalar.
+    let mut bytes = [0; 256];
+    let mut len = 0;
+    for token in tokens {
+        let chunk = sampled_bytes(token);
+        if chunk.is_empty() || !token.logprob.is_finite() || chunk.len() > bytes.len() - len {
+            return false;
+        }
+        bytes[len..len + chunk.len()].copy_from_slice(chunk);
+        len += chunk.len();
+    }
+    std::str::from_utf8(&bytes[..len]).is_err_and(|e| e.error_len().is_none())
 }
 
 /// Map a parser-native [`ToolCallResponse`] onto the protocol/wire

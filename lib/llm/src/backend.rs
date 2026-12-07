@@ -1162,10 +1162,12 @@ impl Decoder {
     pub fn process_token_ids(&mut self, token_ids: &[TokenIdType]) -> Result<SeqResult> {
         let mut text: Option<String> = None;
         let mut tokens = Vec::with_capacity(token_ids.len());
-        let mut scores_unaligned = false;
+        // Only text held across this frame's boundaries can refer to sampled
+        // positions outside it. A transient hold entirely inside the frame can
+        // still be proven to align with its own sampled bytes.
+        let started_with_jailed_text = self.jailed_bytes != 0;
 
         for token_id in token_ids {
-            let was_jailed = self.jailed_bytes != 0;
             let StepResult {
                 token,
                 released_text,
@@ -1180,7 +1182,6 @@ impl Decoder {
                 text.get_or_insert_with(|| String::with_capacity(token_ids.len()))
                     .push_str(released_text);
             }
-            scores_unaligned |= was_jailed || self.jailed_bytes != 0 || token != released_text;
             tokens.push(token);
 
             if let Some(stop_trigger) = stop_trigger {
@@ -1188,7 +1189,7 @@ impl Decoder {
                     tokens,
                     text,
                     stop_trigger: Some(stop_trigger),
-                    scores_unaligned,
+                    scores_unaligned: started_with_jailed_text || self.jailed_bytes != 0,
                 });
             }
         }
@@ -1197,7 +1198,7 @@ impl Decoder {
             tokens,
             text,
             stop_trigger: None,
-            scores_unaligned,
+            scores_unaligned: started_with_jailed_text || self.jailed_bytes != 0,
         })
     }
 
@@ -1547,6 +1548,20 @@ mod tests {
                 None,
                 "中",
                 vec![(163, -0.125), (119, -0.25), (258, -0.375)],
+            ),
+            (
+                vec![vec![1, 163], vec![119, 258]],
+                None,
+                "a中",
+                vec![(1, -0.125), (163, -0.25), (119, -0.375), (258, -0.5)],
+            ),
+            (vec![vec![163], vec![1]], None, "�a", vec![]),
+            (vec![vec![163, 1]], None, "�a", vec![]),
+            (
+                vec![vec![1, 3]],
+                Some("ab"),
+                "ac",
+                vec![(1, -0.125), (3, -0.25)],
             ),
             (
                 vec![vec![3], vec![1], vec![1], vec![2]],
