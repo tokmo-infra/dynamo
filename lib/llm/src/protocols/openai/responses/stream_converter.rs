@@ -9,7 +9,7 @@
 //! `response.output_text.done` -> `response.content_part.done` ->
 //! `response.output_item.done` -> `response.completed` -> `[DONE]`
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::response::sse::Event;
@@ -35,7 +35,9 @@ use uuid::Uuid;
 use dynamo_protocols::types::{ChatCompletionMessageContent, FinishReason};
 
 use super::{ResponseParams, convert_top_logprobs, responses_incomplete_reason};
-use crate::protocols::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+use crate::protocols::openai::chat_completions::{
+    NvCreateChatCompletionStreamResponse, SampledTextAlignment,
+};
 use crate::protocols::unified::ResponsesContext;
 
 fn event_logprobs(logprobs: &[LogProb]) -> Vec<ResponseLogProb> {
@@ -74,6 +76,7 @@ pub struct ResponseStreamConverter {
     message_output_status: Option<OutputStatus>,
     accumulated_text: String,
     accumulated_logprobs: Vec<LogProb>,
+    sampled_text_alignment: HashMap<u32, SampledTextAlignment>,
     // Ordered reasoning spans; a new item opens when reasoning resumes after
     // a tool call.
     reasoning_items: Vec<ReasoningState>,
@@ -161,6 +164,7 @@ impl ResponseStreamConverter {
             message_output_status: None,
             accumulated_text: String::new(),
             accumulated_logprobs: Vec::new(),
+            sampled_text_alignment: HashMap::new(),
             reasoning_items: Vec::new(),
             active_reasoning_index: None,
             function_call_items: Vec::new(),
@@ -460,6 +464,15 @@ impl ResponseStreamConverter {
                 self.append_reasoning_delta(reasoning, events);
             }
 
+            let logprobs = if self.params.wants_output_logprobs() {
+                self.params.delta_logprobs(
+                    choice,
+                    self.sampled_text_alignment.entry(choice.index).or_default(),
+                )
+            } else {
+                Vec::new()
+            };
+
             // Handle text content deltas — extract text from the enum
             let content_text = match &delta.content {
                 Some(ChatCompletionMessageContent::Text(text)) => Some(text.as_str()),
@@ -517,9 +530,6 @@ impl ResponseStreamConverter {
 
                 // Emit text delta
                 self.accumulated_text.push_str(content);
-                let logprobs = self
-                    .params
-                    .visible_logprobs(content, choice.logprobs.as_ref());
                 let delta_logprobs = event_logprobs(&logprobs);
                 self.accumulated_logprobs.extend(logprobs);
                 let text_delta =

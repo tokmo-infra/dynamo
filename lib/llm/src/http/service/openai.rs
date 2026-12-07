@@ -87,8 +87,7 @@ use crate::protocols::openai::{
     },
     rerank::{NvCreateRerankRequest, NvCreateRerankResponse},
     responses::{
-        NvCreateResponse, NvResponse, ResponseParams, ResponsesConversionError,
-        chat_completion_to_response,
+        NvCreateResponse, NvResponse, ResponseParams, ResponseTextScores, ResponsesConversionError,
     },
     videos::{NvCreateVideoRequest, NvVideosResponse},
 };
@@ -4510,6 +4509,20 @@ async fn responses(
                 error_response
             })?;
 
+        let mut visible_scores = ResponseTextScores::default();
+        let stream = stream.map(|mut chunk| {
+            if let Some(chat) = &mut chunk.data {
+                for choice in &mut chat.inner.choices {
+                    if response_params.wants_output_logprobs() {
+                        visible_scores.observe(choice, &response_params);
+                    }
+                    // Avoid merging unscoped scores across output channels.
+                    choice.logprobs = None;
+                }
+            }
+            chunk
+        });
+
         let response =
             NvCreateChatCompletionResponse::from_annotated_stream(stream, parsing_options.clone())
                 .await
@@ -4523,19 +4536,19 @@ async fn responses(
                 })?;
 
         // Convert NvCreateChatCompletionResponse --> NvResponse
-        let response: NvResponse =
-            chat_completion_to_response(response, &response_params, responses_ctx.as_ref())
-                .map_err(|e| {
-                    tracing::error!(
-                        request_id,
-                        "Failed to convert NvCreateChatCompletionResponse to NvResponse: {:?}",
-                        e
-                    );
-                    let err_response =
-                        ErrorMessage::internal_server_error("Failed to convert internal response");
-                    inflight_guard.mark_error(extract_error_type_from_response(&err_response));
-                    err_response
-                })?;
+        let response: NvResponse = visible_scores
+            .into_response(response, &response_params, responses_ctx.as_ref())
+            .map_err(|e| {
+                tracing::error!(
+                    request_id,
+                    "Failed to convert NvCreateChatCompletionResponse to NvResponse: {:?}",
+                    e
+                );
+                let err_response =
+                    ErrorMessage::internal_server_error("Failed to convert internal response");
+                inflight_guard.mark_error(extract_error_type_from_response(&err_response));
+                err_response
+            })?;
 
         inflight_guard.mark_ok();
         // If the engine context was killed (client disconnect), the response was

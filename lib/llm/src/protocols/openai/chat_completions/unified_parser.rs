@@ -1237,9 +1237,8 @@ pub(crate) fn fanout_llm_metrics_position(choices: &[ChatChoiceStream]) -> Optio
 /// An empty streaming choice for `index`, used as the base every emitted chunk is
 /// filled in from.
 ///
-/// `logprobs` is dropped on purpose: once parsing rewrites a choice, the emitted text
-/// no longer lines up token-for-token with the backend's raw stream, so per-token
-/// logprobs would be attached to the wrong characters.
+/// Scores start empty. The projection can restore them on unchanged visible
+/// text after verifying byte alignment with the backend's sampled tokens.
 pub(crate) fn empty_choice(index: u32) -> ChatChoiceStream {
     #[allow(deprecated)]
     ChatChoiceStream {
@@ -1599,6 +1598,7 @@ impl QuotedControlMarkerProbe {
 pub(crate) struct ChoiceState {
     glm_native_input: Option<String>,
     incomplete_native_call: bool,
+    sampled_text_alignment: super::SampledTextAlignment,
     family: String,
     parser: Box<dyn UnifiedParser>,
     tool_output_mode: UnifiedToolOutputMode,
@@ -1682,6 +1682,7 @@ impl ChoiceState {
                 && matches!(&tool_output_mode, UnifiedToolOutputMode::Native))
             .then(String::new),
             incomplete_native_call: false,
+            sampled_text_alignment: Default::default(),
             family: family.to_string(),
             parser,
             tool_output_mode,
@@ -1710,6 +1711,7 @@ impl ChoiceState {
         Ok(Self {
             glm_native_input: (family == GLM47_UNIFIED_FAMILY).then(String::new),
             incomplete_native_call: false,
+            sampled_text_alignment: Default::default(),
             family: family.to_string(),
             parser: create_unified_parser_for_family(family, tools)?,
             tool_output_mode: UnifiedToolOutputMode::Native,
@@ -2065,8 +2067,30 @@ impl ChoiceState {
         let count = deltas.len();
         let mut choices = Vec::with_capacity(count.max(1));
 
+        // DeepSeek V4.1 uses this parser even for ordinary text. Preserve
+        // measured scores on the unchanged fast path, but never copy a raw
+        // chunk's scores onto rewritten, split, or buffered output.
+        let mut aligned_logprobs = if self.family == DEEPSEEK_V41_UNIFIED_FAMILY {
+            let text = match (deltas.as_slice(), super::unambiguous_text(&original)) {
+                ([UnifiedParserEvent::Text(text)], Some(raw)) if text == raw => Some(raw),
+                ([], Some("")) => Some(""),
+                _ => None,
+            };
+            self.sampled_text_alignment
+                .project(text, original.logprobs.as_ref(), finish_reason.is_some())
+                .map(|samples| dynamo_protocols::types::ChatChoiceLogprobs {
+                    content: Some(samples.into_owned()),
+                    refusal: None,
+                })
+        } else {
+            None
+        };
+
         for (position, delta) in deltas.into_iter().enumerate() {
             let mut choice = self.delta_to_choice(index, delta);
+            if position == 0 {
+                choice.logprobs = aligned_logprobs.take();
+            }
             if Some(position) == envelope_position {
                 choice.delta.role = original.delta.role;
                 choice.delta.refusal = original.delta.refusal.clone();
@@ -3047,6 +3071,9 @@ where
             let mut qwen_source_metadata_deferred = false;
             for mut original in originals {
                 if already_parsed(&original) {
+                    if let Some(state) = states.get_mut(&original.index) {
+                        state.sampled_text_alignment = Default::default();
+                    }
                     if let Some(prefix) = undecided_guided_prefix.remove(&original.index)
                         && let Some(choice) = resolve_guided_prefix(original.index, prefix, policy, prefill) { emitted.push(choice); }
                     // Record this index exists even if no `ChoiceState` is ever
@@ -3847,6 +3874,70 @@ pub(crate) mod tests {
         assert_eq!(
             configured_family(None, Some("deepseek_v41")),
             Some("deepseek_v41")
+        );
+    }
+
+    #[tokio::test]
+    async fn deepseek_v41_keeps_only_aligned_visible_sampled_scores() {
+        let scored = |text: &str, bytes: &[u8], score: f32, finish| {
+            let mut chunk = chunk(text, finish);
+            chunk.data.as_mut().unwrap().inner.choices[0].logprobs = Some(
+                serde_json::from_value(serde_json::json!({"content":[{
+                    "token": text, "bytes": bytes, "logprob": score, "top_logprobs": []
+                }]}))
+                .unwrap(),
+            );
+            chunk
+        };
+        const CALL: &str = concat!(
+            r#"<｜DSML｜ calls><｜DSML｜ invoke name="get_weather">"#,
+            r#"<｜DSML｜ parameter name="city" string="true">東京</｜DSML｜ parameter>"#,
+            "</｜DSML｜ invoke></｜DSML｜ calls>"
+        );
+        let chunks = [
+            scored("same", b"same", -9.0, false),
+            scored("</think>first", b"</think>first", -7.0, false),
+            scored("same", b"same", -0.5, false),
+            scored("", &[0xe4, 0xbd], -0.25, false),
+            scored("你", &[0xa0], -0.75, false),
+            scored(CALL, CALL.as_bytes(), -8.0, true),
+        ];
+        let responses = apply_stream(
+            stream::iter(chunks),
+            Some(weather_tools()),
+            None,
+            false,
+            UnifiedParserStartingState::Reasoning,
+            DEEPSEEK_V41_UNIFIED_FAMILY,
+        )
+        .collect::<Vec<_>>()
+        .await;
+        let choices = collect_choices(&responses);
+        assert!(
+            choices
+                .iter()
+                .any(|c| c.delta.reasoning_content.as_deref() == Some("same"))
+        );
+        assert!(choices.iter().any(|c| c.delta.tool_calls.is_some()));
+        let scored: Vec<_> = choices
+            .iter()
+            .filter_map(|c| {
+                c.logprobs
+                    .as_ref()
+                    .map(|lp| (&c.delta.content, lp.content.as_ref().unwrap()))
+            })
+            .collect();
+        assert_eq!(scored.len(), 2);
+        assert!(
+            matches!(scored[0].0, Some(ChatCompletionMessageContent::Text(text)) if text == "same")
+        );
+        assert_eq!(scored[0].1[0].logprob, -0.5);
+        assert!(
+            matches!(scored[1].0, Some(ChatCompletionMessageContent::Text(text)) if text == "你")
+        );
+        assert_eq!(
+            scored[1].1.iter().map(|s| s.logprob).collect::<Vec<_>>(),
+            [-0.25, -0.75]
         );
     }
 
@@ -8374,6 +8465,7 @@ pub(crate) mod tests {
         let mut state = ChoiceState {
             glm_native_input: None,
             incomplete_native_call: false,
+            sampled_text_alignment: Default::default(),
             family: "test".to_string(),
             parser: Box::new(PartialCommitParser {
                 recovered: "<broken>".to_string(),

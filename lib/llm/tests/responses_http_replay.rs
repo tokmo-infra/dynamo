@@ -477,56 +477,208 @@ async fn output_logprobs_follow_visible_text_in_json_and_sse() {
         use dynamo_llm::protocols::Annotated;
         use dynamo_llm::protocols::openai::chat_completions::NvCreateChatCompletionStreamResponse;
 
-        let chunk = |content: Option<&str>, reasoning: Option<&str>, score_token: &str, finish: Option<&str>| {
+        let chunk = |content: Option<&str>,
+                     reasoning: Option<&str>,
+                     score_bytes: Option<&str>,
+                     finish: Option<&str>| {
             let mut delta = json!({"role":"assistant","content":content});
-            if let Some(reasoning) = reasoning { delta["reasoning_content"] = json!(reasoning); }
+            if let Some(reasoning) = reasoning {
+                delta["reasoning_content"] = json!(reasoning);
+            }
+            let logprobs = score_bytes.map(|token| {
+                json!({"content":[{
+                    "token":"untrusted label","logprob":-0.75,"bytes":token.as_bytes(),
+                    "top_logprobs":[{"token":"candidate label","logprob":-1.25,"bytes":[99]}]
+                }]})
+            });
             let data = serde_json::from_value::<NvCreateChatCompletionStreamResponse>(json!({
                 "id":"chatcmpl-cpu", "model":MODEL, "object":"chat.completion.chunk", "created":1,
-                "choices":[{"index":0,"delta":delta,"finish_reason":finish,
-                    "logprobs":{"content":[{"token":score_token,"logprob":-0.75,"bytes":score_token.as_bytes(),
-                        "top_logprobs":[{"token":"candidate","logprob":-1.25,"bytes":[99]}]}]}}]
-            })).unwrap();
+                "choices":[{"index":0,"delta":delta,"finish_reason":finish,"logprobs":logprobs}]
+            }))
+            .unwrap();
             Annotated::from_data(data)
         };
-        let clean = vec![chunk(Some("Hello"), None, "Hello", None),
-                         chunk(Some("!"), None, "!", Some("stop"))];
-        let mixed = vec![chunk(Some("Hello"), Some("private"), "privateHello", None),
-                         chunk(Some("!"), None, "!", Some("stop"))];
-        let svc = HarnessService::start([clean.clone(), clean.clone(), clean.clone(), clean, mixed]).await;
-        for (stream, k, include, mismatch) in [(false, Some(1), true, false), (true, Some(0), false, false),
-                                               (false, Some(0), false, false), (false, None, false, false),
-                                               (true, None, true, true)] {
+        let clean = vec![
+            chunk(Some("Hello"), None, Some("Hello"), None),
+            chunk(Some("!"), None, Some("!"), Some("stop")),
+        ];
+        let mixed = vec![
+            chunk(Some("Hello"), Some("Hello"), Some("Hello"), None),
+            chunk(Some("!"), None, Some("!"), Some("stop")),
+        ];
+        let hidden = vec![
+            chunk(None, Some("Hello"), Some("Hello"), None),
+            chunk(Some("Hello"), None, None, None),
+            chunk(Some("!"), None, Some("!"), Some("stop")),
+        ];
+        let svc = HarnessService::start([
+            clean.clone(),
+            clean.clone(),
+            clean.clone(),
+            clean,
+            mixed.clone(),
+            mixed,
+            hidden.clone(),
+            hidden,
+        ])
+        .await;
+        for (stream, k, include, mismatch) in [
+            (false, Some(1), true, false),
+            (true, Some(0), false, false),
+            (false, Some(0), false, false),
+            (false, None, false, false),
+            (true, None, true, true),
+            (false, None, true, true),
+            (false, Some(0), false, true),
+            (true, Some(0), false, true),
+        ] {
             let mut request = json!({"model":MODEL, "input":"ping", "stream":stream});
-            if let Some(k) = k { request["top_logprobs"] = json!(k); }
-            if include { request["include"] = json!(["message.output_text.logprobs"]); }
+            if let Some(k) = k {
+                request["top_logprobs"] = json!(k);
+            }
+            if include {
+                request["include"] = json!(["message.output_text.logprobs"]);
+            }
             let reply = post_responses(&svc, &request).await;
             assert_eq!(reply.status(), reqwest::StatusCode::OK);
             let body = if stream {
                 let events = parse_json_sse(&reply.text().await.unwrap()).await.unwrap();
-                let deltas: Vec<_> = events.iter().filter(|e| e.event == "response.output_text.delta").collect();
+                let deltas: Vec<_> = events
+                    .iter()
+                    .filter(|e| e.event == "response.output_text.delta")
+                    .collect();
                 assert_eq!(deltas.len(), 2);
-                if mismatch { assert_eq!(deltas[0].data["logprobs"], json!([])); }
-                else { assert_eq!(deltas[0].data["logprobs"][0]["token"], "Hello"); }
+                if mismatch {
+                    assert_eq!(deltas[0].data["logprobs"], json!([]));
+                } else {
+                    assert_eq!(deltas[0].data["logprobs"][0]["token"], "Hello");
+                }
                 assert_eq!(deltas[1].data["logprobs"][0]["token"], "!");
-                let done = &events.iter().find(|e| e.event == "response.output_text.done").unwrap().data;
-                assert_eq!(done["logprobs"].as_array().unwrap().len(), if mismatch {1} else {2});
-                events.iter().find(|e| e.event == "response.completed").unwrap().data["response"].clone()
-            } else { reply.json::<Value>().await.unwrap() };
+                let done = &events
+                    .iter()
+                    .find(|e| e.event == "response.output_text.done")
+                    .unwrap()
+                    .data;
+                assert_eq!(
+                    done["logprobs"].as_array().unwrap().len(),
+                    if mismatch { 1 } else { 2 }
+                );
+                events
+                    .iter()
+                    .find(|e| e.event == "response.completed")
+                    .unwrap()
+                    .data["response"]
+                    .clone()
+            } else {
+                reply.json::<Value>().await.unwrap()
+            };
             assert_eq!(body["top_logprobs"], k.unwrap_or(0));
             let output = &body["output"][0]["content"][0];
             assert_eq!(output["text"], "Hello!");
             let scores = output["logprobs"].as_array().unwrap();
-            assert_eq!(scores.len(), if !(include || k.is_some()) {0} else if mismatch {1} else {2});
+            assert_eq!(
+                scores.len(),
+                if !(include || k.is_some()) {
+                    0
+                } else if mismatch {
+                    1
+                } else {
+                    2
+                }
+            );
             if include || k.is_some() {
                 assert_eq!(scores.last().unwrap()["token"], "!");
                 assert_eq!(scores[0]["logprob"], -0.75);
-                assert_eq!(scores[0]["top_logprobs"].as_array().unwrap().len(), k.unwrap_or(0) as usize);
+                assert_eq!(
+                    scores[0]["top_logprobs"].as_array().unwrap().len(),
+                    k.unwrap_or(0) as usize
+                );
+                if k == Some(1) {
+                    assert_eq!(scores[0]["top_logprobs"][0]["token"], "c");
+                }
             }
         }
         let requests = svc.engine.take_requests().await;
-        assert_eq!(requests.len(), 5);
-        assert_eq!(requests.iter().map(|r| r.inner.logprobs).collect::<Vec<_>>(), [Some(true),Some(true),Some(true),None,Some(true)]);
-        assert_eq!(requests.iter().map(|r| r.inner.top_logprobs).collect::<Vec<_>>(), [Some(1),Some(0),Some(0),None,Some(0)]);
+        assert_eq!(requests.len(), 8);
+        assert_eq!(
+            requests
+                .iter()
+                .map(|r| r.inner.logprobs)
+                .collect::<Vec<_>>(),
+            [
+                Some(true),
+                Some(true),
+                Some(true),
+                None,
+                Some(true),
+                Some(true),
+                Some(true),
+                Some(true)
+            ]
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .map(|r| r.inner.top_logprobs)
+                .collect::<Vec<_>>(),
+            [
+                Some(1),
+                Some(0),
+                Some(0),
+                None,
+                Some(0),
+                Some(0),
+                Some(0),
+                Some(0)
+            ]
+        );
+        svc.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn output_logprobs_join_split_utf8_only_within_visible_text() {
+    temp_env::async_with_vars(ENV, async {
+        use dynamo_llm::protocols::Annotated;
+        use dynamo_llm::protocols::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+
+        let chunk = |delta: Value, bytes: &[u8], finish: Option<&str>| {
+            Annotated::from_data(serde_json::from_value::<NvCreateChatCompletionStreamResponse>(json!({
+                "id":"chatcmpl-cpu", "model":MODEL, "object":"chat.completion.chunk", "created":1,
+                "choices":[{"index":0,"delta":delta,"finish_reason":finish,
+                    "logprobs":{"content":[{"token":"ignored label","bytes":bytes,
+                        "logprob":-0.5,"top_logprobs":[]}]}}]
+            })).unwrap())
+        };
+        let head = chunk(json!({"content":""}), &[0xe4, 0xbd], None);
+        let tail = chunk(json!({"content":"你"}), &[0xa0], Some("stop"));
+        let split = vec![head.clone(), tail.clone()];
+        let crossed = vec![head, chunk(json!({"reasoning_content":"private"}), b"private", None), tail];
+        let svc = HarnessService::start([split.clone(), split, crossed.clone(), crossed]).await;
+        for (stream, expected) in [(false, 2), (true, 2), (false, 0), (true, 0)] {
+            let reply = post_responses(&svc, &json!({
+                "model": MODEL, "input":"ping", "stream":stream, "top_logprobs":0
+            })).await;
+            assert_eq!(reply.status(), reqwest::StatusCode::OK);
+            let body = if stream {
+                let events = parse_json_sse(&reply.text().await.unwrap()).await.unwrap();
+                let delta = events.iter().find(|e| e.event == "response.output_text.delta").unwrap();
+                assert_eq!(delta.data["delta"], "你");
+                assert_eq!(delta.data["logprobs"].as_array().unwrap().len(), expected);
+                events.iter().find(|e| e.event == "response.completed").unwrap().data["response"].clone()
+            } else { reply.json().await.unwrap() };
+            let output = &body["output"][0]["content"][0];
+            assert_eq!(output["text"], "你");
+            let scores = output["logprobs"].as_array().unwrap();
+            assert_eq!(scores.len(), expected);
+            if expected == 2 {
+                assert_eq!(scores[0]["bytes"], json!([228, 189]));
+                assert_eq!(scores[1]["bytes"], json!([160]));
+                assert_eq!(scores[0]["token"], "�");
+            }
+        }
         svc.shutdown().await;
     }).await;
 }

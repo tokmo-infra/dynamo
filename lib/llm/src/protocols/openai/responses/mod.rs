@@ -19,7 +19,8 @@ use dynamo_protocols::types::responses::{
     ToolChoiceAllowedMode, ToolChoiceOptions, ToolChoiceParam, TopLogProb, Truncation,
 };
 use dynamo_protocols::types::{
-    ChatChoiceLogprobs, ChatCompletionMessageToolCall, ChatCompletionNamedToolChoice,
+    ChatChoiceLogprobs, ChatChoiceStream, ChatCompletionMessageContent,
+    ChatCompletionMessageToolCall, ChatCompletionNamedToolChoice,
     ChatCompletionRequestAssistantMessage, ChatCompletionRequestAssistantMessageContent,
     ChatCompletionRequestMessage, ChatCompletionRequestMessageContentPartImage,
     ChatCompletionRequestMessageContentPartImageArgs, ChatCompletionRequestMessageContentPartText,
@@ -27,10 +28,10 @@ use dynamo_protocols::types::{
     ChatCompletionRequestToolMessage, ChatCompletionRequestToolMessageContent,
     ChatCompletionRequestToolMessageContentPart, ChatCompletionRequestUserMessage,
     ChatCompletionRequestUserMessageContent, ChatCompletionRequestUserMessageContentPart,
-    ChatCompletionTool, ChatCompletionToolChoiceOption, ChatCompletionToolType,
-    CreateChatCompletionRequest, FinishReason, FunctionName, FunctionObject, FunctionType,
-    ImageUrl, ReasoningContent, ReasoningEffort as ChatReasoningEffort, ResponseFormat,
-    ServiceTier as ChatServiceTier,
+    ChatCompletionTokenLogprob, ChatCompletionTool, ChatCompletionToolChoiceOption,
+    ChatCompletionToolType, CreateChatCompletionRequest, FinishReason, FunctionName,
+    FunctionObject, FunctionType, ImageUrl, ReasoningContent,
+    ReasoningEffort as ChatReasoningEffort, ResponseFormat, ServiceTier as ChatServiceTier,
 };
 use dynamo_runtime::protocols::annotated::AnnotationsProvider;
 use serde::{Deserialize, Serialize};
@@ -38,7 +39,10 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 use validator::Validate;
 
-use super::chat_completions::{NvCreateChatCompletionRequest, NvCreateChatCompletionResponse};
+use super::chat_completions::{
+    NvCreateChatCompletionRequest, NvCreateChatCompletionResponse, SampledTextAlignment,
+    aligned_sampled_tokens, unambiguous_text,
+};
 use super::{OpenAISamplingOptionsProvider, OpenAIStopConditionsProvider};
 use crate::protocols::common::extensions::{NvExt, NvExtProvider};
 
@@ -1096,54 +1100,36 @@ fn output_logprobs_requested(include: Option<&[IncludeEnum]>, top_logprobs: Opti
 // Chat's parser can split a generation chunk into reasoning, tools, and visible
 // content. Only project a set of scores that reconstructs the exact visible
 // bytes in this chunk. Do not expose refusal, hidden reasoning, or tool tokens.
-fn visible_logprobs(
-    text: &str,
-    choices: Option<&ChatChoiceLogprobs>,
-    limit: usize,
-) -> Vec<LogProb> {
-    let Some(tokens) = choices.and_then(|choice| choice.content.as_deref()) else {
-        return Vec::new();
-    };
-    let mut remaining = text.as_bytes();
-    for token in tokens {
-        let bytes = token
-            .bytes
-            .as_deref()
-            .unwrap_or_else(|| token.token.as_bytes());
-        let Some(tail) = remaining.strip_prefix(bytes) else {
-            return Vec::new();
-        };
-        if bytes.is_empty() || !token.logprob.is_finite() {
-            return Vec::new();
-        }
-        remaining = tail;
-    }
-    if !remaining.is_empty() {
-        return Vec::new();
-    }
+fn wire_logprobs(tokens: &[ChatCompletionTokenLogprob], limit: usize) -> Vec<LogProb> {
     tokens
         .iter()
-        .map(|token| LogProb {
-            bytes: token
+        .map(|token| {
+            let bytes = token
                 .bytes
                 .clone()
-                .unwrap_or_else(|| token.token.as_bytes().to_vec()),
-            token: token.token.clone(),
-            logprob: f64::from(token.logprob),
-            top_logprobs: token
-                .top_logprobs
-                .iter()
-                .take(limit)
-                .filter(|candidate| candidate.logprob.is_finite())
-                .map(|candidate| TopLogProb {
-                    bytes: candidate
-                        .bytes
-                        .clone()
-                        .unwrap_or_else(|| candidate.token.as_bytes().to_vec()),
-                    token: candidate.token.clone(),
-                    logprob: f64::from(candidate.logprob),
-                })
-                .collect(),
+                .unwrap_or_else(|| token.token.as_bytes().to_vec());
+            LogProb {
+                token: String::from_utf8_lossy(&bytes).into_owned(),
+                bytes,
+                logprob: f64::from(token.logprob),
+                top_logprobs: token
+                    .top_logprobs
+                    .iter()
+                    .filter(|candidate| candidate.logprob.is_finite())
+                    .take(limit)
+                    .map(|candidate| {
+                        let bytes = candidate
+                            .bytes
+                            .clone()
+                            .unwrap_or_else(|| candidate.token.as_bytes().to_vec());
+                        TopLogProb {
+                            token: String::from_utf8_lossy(&bytes).into_owned(),
+                            bytes,
+                            logprob: f64::from(candidate.logprob),
+                        }
+                    })
+                    .collect(),
+            }
         })
         .collect()
 }
@@ -1208,15 +1194,39 @@ pub(crate) fn responses_incomplete_reason(
 }
 
 impl ResponseParams {
-    fn visible_logprobs(&self, text: &str, choices: Option<&ChatChoiceLogprobs>) -> Vec<LogProb> {
-        if !output_logprobs_requested(self.include.as_deref(), self.top_logprobs) {
+    pub(crate) fn wants_output_logprobs(&self) -> bool {
+        output_logprobs_requested(self.include.as_deref(), self.top_logprobs)
+    }
+
+    fn delta_logprobs(
+        &self,
+        choice: &ChatChoiceStream,
+        alignment: &mut SampledTextAlignment,
+    ) -> Vec<LogProb> {
+        if !self.wants_output_logprobs() {
             return Vec::new();
         }
-        visible_logprobs(
-            text,
-            choices,
-            usize::from(convert_top_logprobs(self.top_logprobs).unwrap_or(0)),
-        )
+        alignment
+            .project(
+                unambiguous_text(choice),
+                choice.logprobs.as_ref(),
+                choice.finish_reason.is_some(),
+            )
+            .map(|tokens| wire_logprobs(&tokens, self.top_logprobs_limit()))
+            .unwrap_or_default()
+    }
+
+    fn visible_logprobs(&self, text: &str, choices: Option<&ChatChoiceLogprobs>) -> Vec<LogProb> {
+        if !self.wants_output_logprobs() {
+            return Vec::new();
+        }
+        aligned_sampled_tokens(text, choices)
+            .map(|tokens| wire_logprobs(tokens, self.top_logprobs_limit()))
+            .unwrap_or_default()
+    }
+
+    fn top_logprobs_limit(&self) -> usize {
+        usize::from(convert_top_logprobs(self.top_logprobs).unwrap_or(0))
     }
 
     fn reasoning_summary_requested(&self) -> bool {
@@ -1300,6 +1310,48 @@ pub fn chat_completion_to_response(
     params: &ResponseParams,
     api_context: Option<&crate::protocols::unified::ResponsesContext>,
 ) -> Result<NvResponse, anyhow::Error> {
+    convert_chat_completion(nv_resp, params, api_context, None)
+}
+
+/// Non-streaming Responses records score provenance before Chat aggregation
+/// merges channels. Keep the source text to detect any later parser rewrite.
+#[derive(Default)]
+pub(crate) struct ResponseTextScores(HashMap<u32, ChoiceTextScores>);
+
+#[derive(Default)]
+struct ChoiceTextScores {
+    original: String,
+    scores: Vec<LogProb>,
+    alignment: SampledTextAlignment,
+}
+
+impl ResponseTextScores {
+    pub(crate) fn observe(&mut self, choice: &ChatChoiceStream, params: &ResponseParams) {
+        let entry = self.0.entry(choice.index).or_default();
+        if let Some(ChatCompletionMessageContent::Text(text)) = &choice.delta.content {
+            entry.original.push_str(text);
+        }
+        entry
+            .scores
+            .extend(params.delta_logprobs(choice, &mut entry.alignment));
+    }
+
+    pub(crate) fn into_response(
+        self,
+        nv_resp: NvCreateChatCompletionResponse,
+        params: &ResponseParams,
+        api_context: Option<&crate::protocols::unified::ResponsesContext>,
+    ) -> Result<NvResponse, anyhow::Error> {
+        convert_chat_completion(nv_resp, params, api_context, Some(self))
+    }
+}
+
+fn convert_chat_completion(
+    nv_resp: NvCreateChatCompletionResponse,
+    params: &ResponseParams,
+    api_context: Option<&crate::protocols::unified::ResponsesContext>,
+    projected_scores: Option<ResponseTextScores>,
+) -> Result<NvResponse, anyhow::Error> {
     let names = params.tool_name_map();
     let allowed_names = params.allowed_backend_names(&names);
     let nvext = nv_resp.nvext.clone();
@@ -1374,7 +1426,15 @@ pub fn chat_completion_to_response(
         if let Some(content_text) = content_text
             && !content_text.is_empty()
         {
-            let logprobs = params.visible_logprobs(&content_text, choice.logprobs.as_ref());
+            let logprobs = match projected_scores {
+                Some(mut projected) => projected
+                    .0
+                    .remove(&choice.index)
+                    .filter(|entry| entry.original == content_text)
+                    .map(|entry| entry.scores)
+                    .unwrap_or_default(),
+                None => params.visible_logprobs(&content_text, choice.logprobs.as_ref()),
+            };
             output.push(make_text_message(
                 message_id.clone(),
                 content_text,

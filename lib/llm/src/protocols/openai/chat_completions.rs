@@ -27,12 +27,115 @@ pub(crate) mod unified_parser;
 pub use aggregator::DeltaAggregator;
 pub use delta::DeltaGenerator;
 
+use std::borrow::Cow;
+
 use dynamo_parsers::tool_calling::{ToolCallResponse, ToolCallResponseChunk};
 use dynamo_protocols::types::{
-    ChatChoiceStream, ChatCompletionMessageContent, ChatCompletionMessageToolCall,
-    ChatCompletionMessageToolCallChunk, ChatCompletionStreamResponseDelta, FinishReason,
-    FunctionCall, FunctionCallStream, FunctionType,
+    ChatChoiceLogprobs, ChatChoiceStream, ChatCompletionMessageContent,
+    ChatCompletionMessageToolCall, ChatCompletionMessageToolCallChunk,
+    ChatCompletionStreamResponseDelta, ChatCompletionTokenLogprob, FinishReason, FunctionCall,
+    FunctionCallStream, FunctionType,
 };
+
+/// Return text only if no other generated channel shares the choice's scores.
+#[allow(deprecated)]
+pub(crate) fn unambiguous_text(choice: &ChatChoiceStream) -> Option<&str> {
+    let delta = &choice.delta;
+    if delta
+        .reasoning_content
+        .as_deref()
+        .is_some_and(|r| !r.is_empty())
+        || delta
+            .tool_calls
+            .as_ref()
+            .is_some_and(|calls| !calls.is_empty())
+        || delta.function_call.is_some()
+        || delta.refusal.as_deref().is_some_and(|r| !r.is_empty())
+    {
+        return None;
+    }
+    match &delta.content {
+        Some(ChatCompletionMessageContent::Text(text)) => Some(text),
+        _ => None,
+    }
+}
+
+pub(crate) fn aligned_sampled_tokens<'a>(
+    text: &str,
+    scores: Option<&'a ChatChoiceLogprobs>,
+) -> Option<&'a [ChatCompletionTokenLogprob]> {
+    let tokens = scores?.content.as_deref()?;
+    samples_match_text(text, tokens.iter()).then_some(tokens)
+}
+
+fn samples_match_text<'a>(
+    text: &str,
+    tokens: impl Iterator<Item = &'a ChatCompletionTokenLogprob>,
+) -> bool {
+    let mut remaining = text.as_bytes();
+    for token in tokens {
+        let bytes = sampled_bytes(token);
+        if bytes.is_empty() || !token.logprob.is_finite() {
+            return false;
+        }
+        let Some(rest) = remaining.strip_prefix(bytes) else {
+            return false;
+        };
+        remaining = rest;
+    }
+    !text.is_empty() && remaining.is_empty()
+}
+
+fn sampled_bytes(token: &ChatCompletionTokenLogprob) -> &[u8] {
+    token.bytes.as_deref().unwrap_or(token.token.as_bytes())
+}
+
+/// Retain only an incomplete UTF-8 scalar from contiguous empty text frames.
+/// Any other channel or rewrite clears the prefix without emitting its scores.
+#[derive(Default)]
+pub(crate) struct SampledTextAlignment(Vec<ChatCompletionTokenLogprob>);
+
+impl SampledTextAlignment {
+    pub(crate) fn project<'a>(
+        &mut self,
+        text: Option<&str>,
+        scores: Option<&'a ChatChoiceLogprobs>,
+        terminal: bool,
+    ) -> Option<Cow<'a, [ChatCompletionTokenLogprob]>> {
+        let mut prefix = std::mem::take(&mut self.0);
+        let text = text?;
+        let tokens = scores?.content.as_deref()?;
+        if text.is_empty() {
+            if terminal || tokens.is_empty() {
+                return None;
+            }
+            let mut bytes = [0; 3];
+            let mut len = 0;
+            for token in prefix.iter().chain(tokens) {
+                let chunk = sampled_bytes(token);
+                if chunk.is_empty() || !token.logprob.is_finite() || chunk.len() > bytes.len() - len
+                {
+                    return None;
+                }
+                bytes[len..len + chunk.len()].copy_from_slice(chunk);
+                len += chunk.len();
+            }
+            if std::str::from_utf8(&bytes[..len])
+                .is_err_and(|e| e.valid_up_to() == 0 && e.error_len().is_none())
+            {
+                prefix.extend_from_slice(tokens);
+                self.0 = prefix;
+            }
+            return None;
+        }
+        if !prefix.is_empty() && samples_match_text(text, prefix.iter().chain(tokens)) {
+            prefix.extend_from_slice(tokens);
+            Some(Cow::Owned(prefix))
+        } else {
+            samples_match_text(text, tokens.iter()).then_some(Cow::Borrowed(tokens))
+        }
+    }
+}
 
 /// Map a parser-native [`ToolCallResponse`] onto the protocol/wire
 /// [`ChatCompletionMessageToolCall`].
