@@ -150,6 +150,43 @@ async fn max_tool_calls_does_not_limit_client_functions() {
 
 #[tokio::test]
 #[serial]
+async fn zero_max_tool_calls_returns_bad_request_before_dispatch() {
+    temp_env::async_with_vars(ENV, async {
+        let script = load_agent_fixture("text.sse").await.unwrap();
+        let svc = HarnessService::start([script]).await;
+        for stream in [false, true] {
+            for tools in [
+                json!([tool("read_file")]),
+                json!([]),
+                json!([{"type": "web_search"}]),
+            ] {
+                let response = post_responses(
+                    &svc,
+                    &json!({
+                        "model": MODEL,
+                        "input": "ping",
+                        "stream": stream,
+                        "max_tool_calls": 0,
+                        "tools": tools,
+                    }),
+                )
+                .await;
+                let status = response.status();
+                let body = response.text().await.unwrap();
+                assert_eq!(status, reqwest::StatusCode::BAD_REQUEST, "{body}");
+                let error: Value = serde_json::from_str(&body).unwrap();
+                let message = error["message"].as_str().unwrap();
+                assert!(message.contains("max_tool_calls") && message.contains("positive integer"));
+            }
+        }
+        assert!(svc.engine.take_requests().await.is_empty());
+        svc.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial]
 async fn conversation_is_rejected_before_dispatch() {
     temp_env::async_with_vars(ENV, async {
         let script = load_agent_fixture("text.sse").await.unwrap();

@@ -4178,6 +4178,19 @@ async fn responses(
         request.id(),
     );
 
+    // Match the local Shim's positive-integer validation. The public Responses
+    // reference does not specify a minimum for max_tool_calls.
+    if request.inner.max_tool_calls == Some(0) {
+        inflight_guard.mark_error(ErrorType::Validation);
+        return Err(ErrorMessage::from_http_error(
+            ErrorClass::InvalidRequest,
+            HttpError {
+                code: StatusCode::BAD_REQUEST.as_u16(),
+                message: format!("{VALIDATION_PREFIX}`max_tool_calls` must be a positive integer."),
+            },
+        ));
+    }
+
     // Handle unsupported fields - if Some(resp) is returned by validate_unsupported_fields,
     // then a field was used that is unsupported. We will log an error message
     // and early return a 501 NOT_IMPLEMENTED status code.
