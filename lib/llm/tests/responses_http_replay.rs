@@ -71,6 +71,83 @@ async fn unsupported_hosted_tools_fail_before_dispatch_or_streaming() {
     .await;
 }
 
+#[tokio::test]
+#[serial]
+async fn max_tool_calls_does_not_limit_client_functions() {
+    temp_env::async_with_vars(ENV, async {
+        let text = load_agent_fixture("text.sse").await.unwrap();
+        let calls = load_agent_fixture("parallel-tools.sse").await.unwrap();
+        let svc = HarnessService::start([text.clone(), calls.clone(), text, calls]).await;
+        for stream in [false, true] {
+            for (choice, expected_calls) in [("none", 0), ("required", 2)] {
+                let response = post_responses(
+                    &svc,
+                    &json!({
+                        "model": MODEL,
+                        "input": "Read /a and /b",
+                        "stream": stream,
+                        "max_tool_calls": 1,
+                        "parallel_tool_calls": true,
+                        "tool_choice": choice,
+                        "tools": [tool("read_file")],
+                    }),
+                )
+                .await;
+                let status = response.status();
+                let body = response.text().await.unwrap();
+                assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+                let completed: Value = if stream {
+                    parse_json_sse(&body)
+                        .await
+                        .unwrap()
+                        .into_iter()
+                        .find(|event| event.event == "response.completed")
+                        .expect("missing response.completed")
+                        .data["response"]
+                        .clone()
+                } else {
+                    serde_json::from_str(&body).unwrap()
+                };
+                assert_eq!(completed["tool_choice"], choice);
+                assert_eq!(completed["max_tool_calls"], Value::Null);
+                let calls = completed["output"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|item| item["type"] == "function_call")
+                    .count();
+                assert_eq!(calls, expected_calls);
+            }
+
+            let response = post_responses(
+                &svc,
+                &json!({
+                    "model": MODEL,
+                    "input": "ping",
+                    "stream": stream,
+                    "max_tool_calls": 1,
+                    "tools": [tool("read_file"), {"type": "web_search"}],
+                }),
+            )
+            .await;
+            assert_eq!(response.status(), reqwest::StatusCode::NOT_IMPLEMENTED);
+            assert!(response.text().await.unwrap().contains("max_tool_calls"));
+        }
+        let requests = svc.engine.take_requests().await;
+        assert_eq!(requests.len(), 4);
+        for (i, request) in requests.iter().enumerate() {
+            let expected = if i % 2 == 0 {
+                ChatCompletionToolChoiceOption::None
+            } else {
+                ChatCompletionToolChoiceOption::Required
+            };
+            assert_eq!(request.inner.tool_choice, Some(expected));
+        }
+        svc.shutdown().await;
+    })
+    .await;
+}
+
 /// Unsupported choices return HTTP 400 without dispatch for unary and streaming
 /// requests even when the supplied function tool definitions are valid.
 #[tokio::test]

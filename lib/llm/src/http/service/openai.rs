@@ -4595,12 +4595,6 @@ pub fn validate_response_unsupported_fields(
             VALIDATION_PREFIX.to_string() + "`prompt` is not supported.",
         ));
     }
-    // Reject directive fields that change semantics if silently dropped.
-    // `max_tool_calls` is a hard cap on tool invocations — accepting it
-    // without enforcement would let a caller send `max_tool_calls: 5` and
-    // see `max_tool_calls: null` in the response, assuming their limit was
-    // honored. Fail loud until real enforcement lands.
-    //
     // Pass-through metadata fields (`prompt_cache_key`,
     // `prompt_cache_retention`, `safety_identifier`) are deliberately
     // accepted and echoed back on the response instead. They're hints for
@@ -4608,7 +4602,10 @@ pub fn validate_response_unsupported_fields(
     // `prompt_cache_key` on every request — and the OpenResponses spec
     // includes them on the response body, so echoing the caller's value
     // makes receipt observable without needing a real backend.
-    if inner.max_tool_calls.is_some() {
+    // This budget applies across built-in tools only. The adapter has no
+    // budget to enforce when it can only dispatch client function calls.
+    // Keep rejecting requests that would require built-in tool support.
+    if inner.max_tool_calls.is_some() && !request.has_only_client_function_tools() {
         return Some(ErrorMessage::not_implemented_error(
             VALIDATION_PREFIX.to_string() + "`max_tool_calls` is not supported.",
         ));
@@ -8231,7 +8228,6 @@ mod tests {
                     })
                 }),
             ),
-            ("max_tool_calls", Box::new(|r| r.max_tool_calls = Some(5))),
         ];
 
         for (field, set_field) in unsupported_cases {

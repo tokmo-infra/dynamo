@@ -1052,6 +1052,24 @@ impl TryFrom<NvCreateResponse> for NvCreateChatCompletionRequest {
 }
 
 impl NvCreateResponse {
+    /// The adapter can accept a built-in tool budget with no built-in tools.
+    /// Client functions, including function-only namespaces, never spend it.
+    pub(crate) fn has_only_client_function_tools(&self) -> bool {
+        self.inner
+            .tools
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .all(|tool| match tool {
+                Tool::Function(_) => true,
+                Tool::Namespace(namespace) => namespace
+                    .tools
+                    .iter()
+                    .all(|tool| matches!(tool, NamespaceToolParamTool::Function(_))),
+                _ => false,
+            })
+    }
+
     pub(crate) fn into_chat_with_tool_names(
         self,
     ) -> anyhow::Result<(NvCreateChatCompletionRequest, ToolNameMap)> {
