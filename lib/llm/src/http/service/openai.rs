@@ -4590,6 +4590,11 @@ pub fn validate_response_unsupported_fields(
             VALIDATION_PREFIX.to_string() + "`previous_response_id` is not supported.",
         ));
     }
+    if inner.conversation.is_some() {
+        return Some(ErrorMessage::not_implemented_error(
+            VALIDATION_PREFIX.to_string() + "`conversation` is not supported.",
+        ));
+    }
     if inner.prompt.is_some() {
         return Some(ErrorMessage::not_implemented_error(
             VALIDATION_PREFIX.to_string() + "`prompt` is not supported.",

@@ -148,6 +148,49 @@ async fn max_tool_calls_does_not_limit_client_functions() {
     .await;
 }
 
+#[tokio::test]
+#[serial]
+async fn conversation_is_rejected_before_dispatch() {
+    temp_env::async_with_vars(ENV, async {
+        let script = load_agent_fixture("text.sse").await.unwrap();
+        let svc = HarnessService::start([script]).await;
+        for stream in [false, true] {
+            for conversation in [json!("conv_test"), json!({"id": "conv_test"})] {
+                let response = post_responses(
+                    &svc,
+                    &json!({
+                        "model": MODEL,
+                        "input": "continue",
+                        "stream": stream,
+                        "conversation": conversation,
+                    }),
+                )
+                .await;
+                let status = response.status();
+                let body = response.text().await.unwrap();
+                assert_eq!(status, reqwest::StatusCode::NOT_IMPLEMENTED, "{body}");
+                let error: Value = serde_json::from_str(&body).unwrap();
+                assert!(error["message"].as_str().unwrap().contains("conversation"));
+            }
+        }
+        assert!(svc.engine.take_requests().await.is_empty());
+
+        let response = post_responses(
+            &svc,
+            &json!({"model": MODEL, "input": "ping", "conversation": null}),
+        )
+        .await;
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["conversation"],
+            Value::Null
+        );
+        assert_eq!(svc.engine.take_requests().await.len(), 1);
+        svc.shutdown().await;
+    })
+    .await;
+}
+
 /// Unsupported choices return HTTP 400 without dispatch for unary and streaming
 /// requests even when the supplied function tool definitions are valid.
 #[tokio::test]
