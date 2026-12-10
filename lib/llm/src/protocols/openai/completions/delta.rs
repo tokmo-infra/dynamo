@@ -94,7 +94,7 @@ impl DeltaGenerator {
                 .zip(top_logprobs.iter())
                 .map(|(((t, tid), lp), top_lps)| {
                     let converted =
-                        convert_backend_top_logprobs(top_lps, t, *tid, *lp, return_as_ids);
+                        convert_backend_top_logprobs(top_lps, t, *tid, *lp, return_as_ids, None);
                     // Completions uses a token-to-logprob object, unlike chat's
                     // array of {token, logprob, bytes} records. Keep the selected
                     // token even when it lies outside the requested top-k.

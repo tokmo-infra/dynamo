@@ -38,7 +38,7 @@ impl NvCreateChatCompletionRequest {
             self.nvext(),
         );
         let mut generator = DeltaGenerator::new(self.inner.model.clone(), options, request_id);
-        generator.suppress_top_logprobs = self.inner.top_logprobs == Some(0);
+        generator.top_logprobs_limit = self.inner.top_logprobs;
         generator.should_return_prompt_logprobs = self.common.prompt_logprobs.is_some();
         generator
     }
@@ -52,7 +52,7 @@ pub struct DeltaGenerator {
     service_tier: Option<dynamo_protocols::types::ServiceTierResponse>,
     /// Choice indices for which the assistant role has already been emitted.
     emitted_role_choices: HashSet<u32>,
-    suppress_top_logprobs: bool,
+    top_logprobs_limit: Option<u8>,
     /// Whether the unary response should include prompt logprobs at its root.
     should_return_prompt_logprobs: bool,
     /// Prompt logprobs may arrive before the terminal backend delta.
@@ -70,7 +70,7 @@ impl DeltaGenerator {
             ),
             service_tier: None,
             emitted_role_choices: HashSet::new(),
-            suppress_top_logprobs: false,
+            top_logprobs_limit: None,
             should_return_prompt_logprobs: false,
             prompt_logprobs: None,
         }
@@ -147,11 +147,14 @@ impl DeltaGenerator {
                 };
                 // Only explicit zero disables alternatives. Preserve the fallback
                 // for positive or omitted counts, even if backend data is missing.
-                let converted = if self.suppress_top_logprobs {
-                    Vec::new()
-                } else {
-                    convert_backend_top_logprobs(top_lps, &token_str, *tid, lp, return_as_ids)
-                };
+                let converted = convert_backend_top_logprobs(
+                    top_lps,
+                    &token_str,
+                    *tid,
+                    lp,
+                    return_as_ids,
+                    self.top_logprobs_limit,
+                );
                 dynamo_protocols::types::ChatCompletionTokenLogprob {
                     token: token_str.clone(),
                     logprob: lp,
@@ -765,7 +768,7 @@ mod tests {
     }
 
     #[test]
-    fn test_chat_logprobs_nonempty_alternatives_unchanged() {
+    fn test_chat_logprobs_selected_outside_top_k_is_only_in_selected_field() {
         let mut request = create_test_request();
         request.inner.logprobs = Some(true);
         request.inner.top_logprobs = Some(1);
@@ -777,7 +780,6 @@ mod tests {
             logprob: -0.25,
             bytes: Some(b"hi".to_vec()),
         }];
-        let expected = convert_backend_top_logprobs(&candidates, "hello", 1, -0.5, false);
         let logprobs = generator
             .create_logprobs(
                 vec![Some("hello".into())],
@@ -788,10 +790,9 @@ mod tests {
             .expect("chosen-token logprobs");
         let content = logprobs.content.expect("chosen-token content");
         assert_eq!(content.len(), 1);
-        assert_eq!(
-            serde_json::to_value(&content[0].top_logprobs).unwrap(),
-            serde_json::to_value(expected).unwrap()
-        );
+        assert_eq!(content[0].token, "hello");
+        assert_eq!(content[0].top_logprobs.len(), 1);
+        assert_eq!(content[0].top_logprobs[0].token, "hi");
     }
 
     fn create_test_request_with_extra_fields(fields: Vec<String>) -> NvCreateChatCompletionRequest {

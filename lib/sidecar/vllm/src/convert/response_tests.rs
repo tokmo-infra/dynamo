@@ -255,6 +255,14 @@ fn output_logprobs_preserve_native_ranks_and_token_metadata() {
     output.num_tokens = 2;
     output.logprobs = vec![-0.25, -0.75];
     output.ranks = vec![1, 3];
+    // Native gRPC may also include the sampled ID among the ranked alternatives.
+    output.candidate_tokens[0]
+        .tokens
+        .push(pb::candidate_token_info::TokenInfo {
+            id: 42,
+            logprob: -0.25,
+            rank: 1,
+        });
     output.candidate_tokens.push(pb::CandidateTokenInfo {
         tokens: vec![pb::candidate_token_info::TokenInfo {
             id: 51,

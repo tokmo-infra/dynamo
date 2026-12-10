@@ -1896,6 +1896,7 @@ fn map_output_logprobs(
                     output.candidate_tokens[index]
                         .tokens
                         .iter()
+                        .filter(|candidate| candidate.id != *token_id)
                         .map(|candidate| TopLogprob {
                             rank: candidate.rank,
                             token_id: candidate.id,

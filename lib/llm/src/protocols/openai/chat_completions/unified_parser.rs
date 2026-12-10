@@ -2067,17 +2067,50 @@ impl ChoiceState {
         let count = deltas.len();
         let mut choices = Vec::with_capacity(count.max(1));
 
-        // DeepSeek V4.1 uses this parser even for ordinary text. Preserve
-        // measured scores on the unchanged fast path, but never copy a raw
-        // chunk's scores onto rewritten, split, or buffered output.
+        // Never transfer scores across channels by matching token spelling. For a
+        // reasoning close in a speculative batch, require a measured raw frame,
+        // the parser's final text event, and an exact sampled boundary after the marker.
+        let mut scored_position = 0;
         let mut aligned_logprobs = if self.family == DEEPSEEK_V41_UNIFIED_FAMILY {
-            let text = match (deltas.as_slice(), super::unambiguous_text(&original)) {
+            let raw = super::unambiguous_text(&original);
+            let text = match (deltas.as_slice(), raw) {
                 ([UnifiedParserEvent::Text(text)], Some(raw)) if text == raw => Some(raw),
                 ([], Some("")) => Some(""),
                 _ => None,
             };
             self.sampled_text_alignment
                 .project(text, original.logprobs.as_ref(), finish_reason.is_some())
+                .or_else(|| {
+                    let (UnifiedParserEvent::Text(visible), prefix_events) = deltas.split_last()?
+                    else {
+                        return None;
+                    };
+                    if visible.is_empty()
+                        || !prefix_events
+                            .iter()
+                            .all(|e| matches!(e, UnifiedParserEvent::Reasoning(_)))
+                    {
+                        return None;
+                    }
+                    let raw = raw?;
+                    let prefix = raw.strip_suffix(visible.as_str())?;
+                    if !prefix.ends_with("</think>") {
+                        return None;
+                    }
+                    let samples = super::aligned_sampled_tokens(raw, original.logprobs.as_ref())?;
+                    let mut bytes = 0;
+                    for (i, token) in samples.iter().enumerate() {
+                        bytes += super::sampled_bytes(token).len();
+                        if bytes == prefix.len() {
+                            scored_position = prefix_events.len();
+                            return Some(std::borrow::Cow::Borrowed(&samples[i + 1..]));
+                        }
+                        if bytes > prefix.len() {
+                            break;
+                        }
+                    }
+                    None
+                })
                 .map(|samples| dynamo_protocols::types::ChatChoiceLogprobs {
                     content: Some(samples.into_owned()),
                     refusal: None,
@@ -2088,7 +2121,7 @@ impl ChoiceState {
 
         for (position, delta) in deltas.into_iter().enumerate() {
             let mut choice = self.delta_to_choice(index, delta);
-            if position == 0 {
+            if position == scored_position {
                 choice.logprobs = aligned_logprobs.take();
             }
             if Some(position) == envelope_position {
@@ -3939,6 +3972,53 @@ pub(crate) mod tests {
             scored[1].1.iter().map(|s| s.logprob).collect::<Vec<_>>(),
             [-0.25, -0.75]
         );
+    }
+
+    #[tokio::test]
+    async fn reasoning_close_shares_frame_with_a_scored_answer() {
+        // Identical strings on both sides must not exchange scores. A token
+        // straddling the closing marker is not an independently scored answer.
+        for (pieces, expected) in [
+            (vec!["OK", "</think>", "OK"], Some(-3.0)),
+            (vec!["OK", "</think>OK"], None),
+        ] {
+            let mut frame = chunk("OK</think>OK", true);
+            let samples = pieces.iter().enumerate().map(|(i, t)| serde_json::json!({
+                "token": t, "bytes": t.as_bytes(), "logprob": -((i+1) as f32), "top_logprobs": []
+            })).collect::<Vec<_>>();
+            frame.data.as_mut().unwrap().inner.choices[0].logprobs =
+                Some(serde_json::from_value(serde_json::json!({"content": samples})).unwrap());
+            let responses = apply_stream(
+                stream::iter([frame]),
+                None,
+                None,
+                false,
+                UnifiedParserStartingState::Reasoning,
+                DEEPSEEK_V41_UNIFIED_FAMILY,
+            )
+            .collect::<Vec<_>>()
+            .await;
+            let choices = collect_choices(&responses);
+            let mut visible = false;
+            for c in choices {
+                if matches!(c.delta.content.as_ref(), Some(ChatCompletionMessageContent::Text(t)) if t == "OK")
+                {
+                    visible = true;
+                    let scores = c
+                        .logprobs
+                        .as_ref()
+                        .and_then(|p| p.content.as_deref())
+                        .unwrap_or_default();
+                    assert_eq!(
+                        scores.iter().map(|s| s.logprob).collect::<Vec<_>>(),
+                        expected.into_iter().collect::<Vec<_>>()
+                    );
+                } else {
+                    assert!(c.logprobs.is_none());
+                }
+            }
+            assert!(visible);
+        }
     }
 
     #[tokio::test]

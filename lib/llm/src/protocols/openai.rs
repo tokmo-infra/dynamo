@@ -297,17 +297,33 @@ pub(crate) fn token_to_utf8_bytes(token: &str) -> Option<Vec<u8>> {
 }
 
 /// Converts a list of internal backend `TopLogprob` entries into the OpenAI-compatible
-/// `TopLogprobs` format. Ensures the selected token is present in the list.
+/// `TopLogprobs` format. An explicit Chat K bounds alternatives independently of
+/// the selected token; legacy Completions includes the selected token in its map.
 pub(crate) fn convert_backend_top_logprobs(
     top_lps: &[common::llm_backend::TopLogprob],
     selected_token: &str,
     selected_token_id: TokenIdType,
     selected_logprob: f32,
     return_tokens_as_token_ids: bool,
+    limit: Option<u8>,
 ) -> Vec<dynamo_protocols::types::TopLogprobs> {
+    if limit == Some(0) {
+        return Vec::new();
+    }
+    let mut candidates: Vec<_> = top_lps.iter().collect();
+    if let Some(k) = limit {
+        candidates.sort_by(|a, b| {
+            b.logprob
+                .total_cmp(&a.logprob)
+                .then_with(|| a.rank.cmp(&b.rank))
+        });
+        let mut seen = std::collections::HashSet::new();
+        candidates.retain(|e| seen.insert(e.token_id));
+        candidates.truncate(usize::from(k));
+    }
     let mut found_selected = false;
-    let mut result: Vec<dynamo_protocols::types::TopLogprobs> = top_lps
-        .iter()
+    let mut result: Vec<dynamo_protocols::types::TopLogprobs> = candidates
+        .into_iter()
         .map(|top_lp| {
             let tok = if return_tokens_as_token_ids {
                 format!("token_id:{}", top_lp.token_id)
@@ -328,7 +344,7 @@ pub(crate) fn convert_backend_top_logprobs(
         })
         .collect();
 
-    if !found_selected {
+    if !found_selected && (limit.is_none() || top_lps.is_empty()) {
         let token = if return_tokens_as_token_ids {
             format!("token_id:{}", selected_token_id)
         } else {

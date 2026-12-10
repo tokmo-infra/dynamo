@@ -466,6 +466,8 @@ impl
                     // stop_reason is only set for user-provided stop sequences, not for system
                     // EOS tokens (HiddenStopTokenDetected). This matches OpenAI API behavior where
                     // stop_reason is only present when a user-specified stop sequence is matched.
+                    let hidden_trailer = !decoder.no_stop_trim && matches!(result.stop_trigger,
+                        Some(StopTrigger::HiddenStopTokenDetected(_) | StopTrigger::UserStopTokenDetected(_)));
                     let (finish_reason, stop_reason) = match &result.stop_trigger {
                         Some(StopTrigger::MaxTokensLimit) => (Some(FinishReason::Length), None),
                         Some(StopTrigger::HiddenStopTokenDetected(_)) => {
@@ -566,12 +568,15 @@ impl
                     let consumed = tokens.len();
                     if consumed < data.token_ids.len() {
                         data.token_ids.truncate(consumed);
-                        if let Some(log_probs) = data.log_probs.as_mut() {
-                            log_probs.truncate(consumed);
-                        }
-                        if let Some(top_logprobs) = data.top_logprobs.as_mut() {
-                            top_logprobs.truncate(consumed);
-                        }
+                    }
+                    // The consumed EOS counts for usage and completion_token_ids, but is
+                    // not a scored output position. Keep visible samples in the same frame.
+                    let scored = consumed.saturating_sub(usize::from(hidden_trailer));
+                    if let Some(scores) = &mut data.log_probs {
+                        scores.truncate(scored);
+                    }
+                    if let Some(candidates) = &mut data.top_logprobs {
+                        candidates.truncate(scored);
                     }
                     data.tokens = Some(tokens);
                     if result.scores_unaligned {
@@ -1538,7 +1543,7 @@ mod tests {
         let hf = ::tokenizers::Tokenizer::from_bytes(serde_json::to_vec(&serde_json::json!({
             "version": "1.0", "added_tokens": [],
             "decoder": {"type": "ByteLevel", "add_prefix_space":true, "trim_offsets":true, "use_regex":true},
-            "model": {"type": "BPE", "vocab":{"ä":163,"¸":119,"Ń":258,"a":1,"b":2,"c":3,"boxes":4}, "merges": []}
+            "model": {"type": "BPE", "vocab":{"ä":163,"¸":119,"Ń":258,"a":1,"b":2,"c":3,"boxes":4,"EOS":5}, "merges": []}
         })).unwrap()).unwrap();
         let partial = crate::model_card::partial_byte_level_tokens(&hf).unwrap();
         assert_eq!(partial.get(&163).map(Vec::as_slice), Some(&[0xe4][..]));
@@ -1567,6 +1572,14 @@ mod tests {
                 "a中",
                 vec![(1, -0.125), (163, -0.25), (119, -0.375), (258, -0.5)],
             ),
+            // Keep visible positions before a hidden stop in a speculative frame.
+            (
+                vec![vec![1, 2, 5, 3]],
+                None,
+                "ab",
+                vec![(1, -0.125), (2, -0.25)],
+            ),
+            (vec![vec![5]], None, "", vec![]),
             (vec![vec![163], vec![1]], None, "�a", vec![]),
             (vec![vec![163, 1]], None, "�a", vec![]),
             (vec![vec![4]], Some("ox"), "b", vec![]),
@@ -1587,6 +1600,7 @@ mod tests {
                 .model("ds41-cpu".into())
                 .token_ids(vec![])
                 .stop_conditions(StopConditions {
+                    stop_token_ids_hidden: Some(vec![5]),
                     stop: stop.map(|s| vec![s.into()]),
                     ..Default::default()
                 })
@@ -1719,8 +1733,8 @@ mod tests {
         assert_eq!(output.text.as_deref(), Some("Okay"));
         assert_eq!(output.tokens, vec![Some("Okay".to_string()), None]);
         assert_eq!(output.token_ids, vec![101, 103]);
-        assert_eq!(output.log_probs, Some(vec![-0.1; 2]));
-        assert_eq!(output.top_logprobs.as_ref().map(Vec::len), Some(2));
+        assert_eq!(output.log_probs, Some(vec![-0.1]));
+        assert_eq!(output.top_logprobs.as_ref().map(Vec::len), Some(1));
         assert_eq!(output.finish_reason, Some(FinishReason::Stop));
         assert_eq!(second.index, Some(1));
         assert_eq!(second.text.as_deref(), Some("Okay"));
