@@ -1130,6 +1130,7 @@ mod tests {
             prompt_logprobs: None,
             llm_metrics: None,
             tool_call_completion: Vec::new(),
+            reasoning_scores: None,
         };
 
         Annotated {
@@ -1180,6 +1181,7 @@ mod tests {
             prompt_logprobs: None,
             llm_metrics: None,
             tool_call_completion: Vec::new(),
+            reasoning_scores: None,
         };
         Annotated {
             data: Some(data),
@@ -1303,6 +1305,7 @@ mod tests {
             prompt_logprobs: None,
             llm_metrics: None,
             tool_call_completion: Vec::new(),
+            reasoning_scores: None,
         };
         let annotated = Annotated {
             data: Some(data),
@@ -1363,6 +1366,7 @@ mod tests {
             prompt_logprobs: None,
             llm_metrics: None,
             tool_call_completion: Vec::new(),
+            reasoning_scores: None,
         };
         Annotated {
             data: Some(data),
@@ -2013,6 +2017,7 @@ mod tests {
             prompt_logprobs: None,
             llm_metrics: None,
             tool_call_completion: Vec::new(),
+            reasoning_scores: None,
         };
 
         // Wrap it in Annotated and create a stream

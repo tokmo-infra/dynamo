@@ -3100,6 +3100,7 @@ where
 
             let originals = std::mem::take(&mut chat.inner.choices);
             let mut emitted: Vec<ChatChoiceStream> = Vec::new();
+            let mut reasoning_scores = HashMap::new();
             let mut deferred_qwen_responses = Vec::new();
             let mut qwen_source_metadata_deferred = false;
             for mut original in originals {
@@ -3621,6 +3622,15 @@ where
                     // carries still reach the client.
                     parsed.push(empty_choice(original.index));
                 }
+                if family == DEEPSEEK_V41_UNIFIED_FAMILY
+                    && let [projected] = parsed.as_slice()
+                    && let Some(raw) = super::unambiguous_text(&original)
+                    && projected.delta.reasoning_content.as_deref() == Some(raw)
+                    && projected.delta.content.is_none() && projected.delta.tool_calls.is_none()
+                    && let Some(rows) = super::aligned_sampled_tokens(raw, original.logprobs.as_ref())
+                {
+                    reasoning_scores.insert(emitted.len(), std::sync::Arc::new(rows.to_vec()));
+                }
                 emitted.extend(parsed);
             }
 
@@ -3661,6 +3671,7 @@ where
                 };
                 let is_last = Some(position) == last;
                 let mut data = chat.clone();
+                data.reasoning_scores = reasoning_scores.remove(&position);
                 if !is_last {
                     data.tool_call_completion.clear();
                 }
@@ -3764,6 +3775,7 @@ pub(crate) mod tests {
             llm_metrics: None,
             prompt_logprobs: None,
             tool_call_completion: Vec::new(),
+            reasoning_scores: None,
         };
         Annotated::from_data(response)
     }
@@ -3945,6 +3957,13 @@ pub(crate) mod tests {
         )
         .collect::<Vec<_>>()
         .await;
+        let reasons: Vec<_> = responses.iter().filter_map(|r| r.data.as_ref())
+            .filter_map(|data| data.reasoning_scores.as_ref().map(|scores| {
+                assert!(data.inner.choices[0].logprobs.is_none());
+                assert_eq!(data.inner.choices[0].delta.reasoning_content.as_deref(), Some("same"));
+                scores[0].logprob
+            })).collect();
+        assert_eq!(reasons, vec![-9.0]);
         let choices = collect_choices(&responses);
         assert!(
             choices
@@ -6735,6 +6754,7 @@ pub(crate) mod tests {
                 llm_metrics: None,
                 prompt_logprobs: None,
                 tool_call_completion: Vec::new(),
+                reasoning_scores: None,
             };
             Annotated::from_data(response)
         }
@@ -8309,6 +8329,7 @@ pub(crate) mod tests {
                 llm_metrics: None,
                 prompt_logprobs: None,
                 tool_call_completion: Vec::new(),
+                reasoning_scores: None,
             };
             Annotated::from_data(response)
         }

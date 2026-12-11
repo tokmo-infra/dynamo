@@ -2500,6 +2500,23 @@ pub fn process_chat_response_using_event_converter_and_observe_metrics(
         annotated.data = None;
     }
 
+    if let Some(scores) = annotated.data.as_mut().and_then(|r| r.reasoning_scores.take()) {
+        let annotated = annotated.map_data(|response| {
+            // Recheck the final delta: synthetic and rewritten frames may clone an envelope.
+            let matches_delta = response.inner.choices.as_slice().first().is_some_and(|c| {
+                response.inner.choices.len() == 1 && c.logprobs.is_none()
+                    && c.delta.content.is_none() && c.delta.tool_calls.is_none()
+                    && c.delta.reasoning_content.as_deref().is_some_and(|s|
+                        crate::protocols::openai::chat_completions::samples_match_text(s, scores.iter()))
+            });
+            let mut value = serde_json::to_value(RoutedReasoning::new(response, reasoning_field)).map_err(|e| e.to_string())?;
+            if matches_delta {
+                value["choices"][0]["logprobs"] = serde_json::json!({"reasoning_content":scores});
+            }
+            Ok(value)
+        });
+        return annotated_to_sse_event(annotated);
+    }
     // Route reasoning at the SSE boundary. Internal representation stays
     // `reasoning_content`.
     let annotated =
@@ -3062,6 +3079,7 @@ mod tests {
                 ..Default::default()
             }),
             tool_call_completion: Vec::new(),
+            reasoning_scores: None,
         };
         let annotated = crate::types::Annotated::from_data(data);
 
@@ -4566,6 +4584,7 @@ mod tests {
                     prompt_logprobs: None,
                     llm_metrics: None,
                     tool_call_completion: Vec::new(),
+                    reasoning_scores: None,
                 },
             ),
             event: None,
@@ -4958,6 +4977,7 @@ mod tests {
                 llm_metrics,
                 prompt_logprobs: None,
                 tool_call_completion: Vec::new(),
+                reasoning_scores: None,
             };
             Annotated {
                 data: Some(response),

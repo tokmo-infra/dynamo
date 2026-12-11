@@ -68,7 +68,7 @@ pub(crate) fn aligned_sampled_tokens<'a>(
     samples_match_text(text, tokens.iter()).then_some(tokens)
 }
 
-fn samples_match_text<'a>(
+pub(crate) fn samples_match_text<'a>(
     text: &str,
     tokens: impl Iterator<Item = &'a ChatCompletionTokenLogprob>,
 ) -> bool {
@@ -437,6 +437,9 @@ pub struct NvCreateChatCompletionStreamResponse {
     /// Internal transport evidence; the HTTP chat converter removes it before SSE serialization.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_call_completion: Vec<ToolCallCompletion>,
+    /// Actual samples for this single reasoning delta, for the HTTP Chat SSE serializer only.
+    #[serde(skip)]
+    pub reasoning_scores: Option<Arc<Vec<ChatCompletionTokenLogprob>>>,
 }
 
 /// Synthetic chunks reuse a real response envelope but consume no backend data.
@@ -451,6 +454,7 @@ pub(crate) fn scrub_synthetic_chunk_metadata(
     data.inner.usage = None;
     data.llm_metrics = None;
     data.tool_call_completion.clear();
+    data.reasoning_scores = None;
     data.nvext = None;
     data.prompt_logprobs = None;
     Some(())

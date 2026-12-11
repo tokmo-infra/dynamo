@@ -6238,6 +6238,7 @@ impl OpenAIPreprocessor {
                     prompt_logprobs,
                     llm_metrics,
                     tool_call_completion: Vec::new(),
+                    reasoning_scores: None,
                 }),
                 id: a.id,
                 event: a.event,
@@ -6372,6 +6373,7 @@ impl OpenAIPreprocessor {
                             prompt_logprobs,
                             llm_metrics,
                             tool_call_completion: Vec::new(),
+                            reasoning_scores: None,
                         }),
                         id: None,
                         event: None,
@@ -10262,6 +10264,7 @@ mod tests {
             prompt_logprobs: None,
             llm_metrics: None,
             tool_call_completion: Vec::new(),
+            reasoning_scores: None,
         })
     }
 
