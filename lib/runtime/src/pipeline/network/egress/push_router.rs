@@ -2500,6 +2500,34 @@ mod tests {
         assert_eq!(state.load(7), 0);
     }
 
+    #[test]
+    fn pre_stream_input_rejection_keeps_the_worker_routable() {
+        use crate::pipeline::network::StreamPrologueError;
+        use crate::pipeline::network::egress::addressed_router::pre_stream_failure_error;
+
+        for kind in [
+            ErrorType::InvalidRequest,
+            ErrorType::Backend(BackendError::InvalidArgument),
+            ErrorType::PayloadTooLarge,
+            ErrorType::UnsupportedMedia,
+        ] {
+            let rejection = DynamoError::builder()
+                .error_type(kind)
+                .message("request rejected")
+                .build();
+            let err = pre_stream_failure_error(StreamPrologueError::new(
+                "Generate Error: request rejected",
+                rejection,
+            ));
+            assert_eq!(err.class(), kind.normalized());
+            assert!(!is_inhibited(&err));
+        }
+
+        // Never trust a diagnostic string in place of a typed worker response.
+        let untyped = StreamPrologueError::from_message("Generate Error: InvalidRequest: n must be 1");
+        assert!(is_inhibited(&pre_stream_failure_error(untyped)));
+    }
+
     /// A mid-generation stream end means the worker dropped the request, so it
     /// must quarantine — otherwise a migration retry can reselect the same
     /// worker before discovery removal catches up.

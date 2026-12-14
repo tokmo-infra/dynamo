@@ -79,10 +79,10 @@ fn is_migration_sensitive(err: &DynamoError) -> bool {
 
 /// Build the error returned when the worker fails before any response bytes.
 ///
-/// The outer type stays [`ErrorType::CannotConnect`], so retry classification
-/// of the outer error is unchanged. A typed error from the worker's prologue is
-/// attached as the cause, which consumers reach with
-/// the semantic migration classifier.
+/// A typed input rejection proves that the worker responded. Preserve it
+/// instead of manufacturing a transport failure that would quarantine a
+/// healthy worker and retry the same invalid input elsewhere. Untyped and
+/// other failures retain the transport wrapper and retry policy.
 ///
 /// Because that walk covers the whole chain, an attached cause is as visible as
 /// the outer type, so causes typed one of [`MIGRATION_SENSITIVE_ERROR_REASONS`]
@@ -96,7 +96,12 @@ pub(crate) fn pre_stream_failure_error(error: StreamPrologueError) -> DynamoErro
         ));
 
     match error.typed_error {
-        Some(typed) if !is_migration_sensitive(&typed) => builder.cause(typed).build(),
+        Some(typed) if !is_migration_sensitive(&typed) => match typed.class() {
+            ErrorType::InvalidRequest | ErrorType::PayloadTooLarge | ErrorType::UnsupportedMedia => {
+                typed
+            }
+            _ => builder.cause(typed).build(),
+        },
         _ => builder.build(),
     }
 }
