@@ -11,6 +11,7 @@
 //!
 //! The Preprocessor will accept any IngressRequest and transform it to a BackendRequest.
 
+mod deepseek_1214;
 pub mod media;
 #[cfg(feature = "mm-routing")]
 pub mod mm_routing;
@@ -3475,7 +3476,15 @@ impl OpenAIPreprocessor {
                 .nvext()
                 .is_some_and(|ext| ext.use_raw_prompt.unwrap_or(false));
 
-            let formatted_prompt = if use_raw_prompt {
+            let formatted_prompt = if request.model() == deepseek_1214::MODEL {
+                if use_raw_prompt || request.nvext().is_some_and(|ext| ext.token_data.is_some()) {
+                    return Err(invalid_argument_error(
+                        "DeepSeek V4.1 1214 requires structured messages".to_owned(),
+                    ));
+                }
+                deepseek_1214::render(self.formatter.as_ref(), request)
+                    .map_err(Self::map_prompt_render_error)?
+            } else if use_raw_prompt {
                 match request.raw_prompt() {
                     Some(prompt) => RenderedPrompt::text(prompt),
                     None => {
