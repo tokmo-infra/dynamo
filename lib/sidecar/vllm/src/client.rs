@@ -55,6 +55,10 @@ impl VllmClient {
         self.pool.len()
     }
 
+    pub(crate) fn health_channel(&self) -> Channel {
+        self.pool.next_channel()
+    }
+
     pub(crate) fn control_client(&self) -> pb::control_client::ControlClient<Channel> {
         pb::control_client::ControlClient::new(self.pool.next_channel())
             .max_encoding_message_size(DEFAULT_MAX_GRPC_MESSAGE_SIZE)

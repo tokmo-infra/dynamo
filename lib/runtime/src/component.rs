@@ -66,6 +66,7 @@ mod client;
 mod component;
 mod endpoint;
 mod namespace;
+pub mod recovery;
 mod registry;
 pub mod service;
 

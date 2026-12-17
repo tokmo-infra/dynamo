@@ -7,6 +7,7 @@ mod args;
 mod client;
 mod convert;
 mod engine;
+mod health;
 mod lora;
 mod model;
 

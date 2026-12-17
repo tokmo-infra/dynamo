@@ -337,6 +337,12 @@ pub trait LLMEngine: Send + Sync + 'static {
         Ok(MetricsBindings::default())
     }
 
+    /// Resolve only on terminal engine failure. Polled during serving and
+    /// dropped on shutdown. The worker owns discovery withdrawal and cleanup.
+    async fn wait_for_failure(&self) -> DynamoError {
+        std::future::pending().await
+    }
+
     /// Canary payload registered with the runtime's `HealthCheckManager`.
     /// `Worker` calls this once after [`start`](LLMEngine::start). Returning
     /// `Ok(None)` (default) disables active probing — the endpoint then
