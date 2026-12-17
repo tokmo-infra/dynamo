@@ -135,7 +135,12 @@ pub mod runtime {
     pub const DYN_RUNTIME_GRACEFUL_SHUTDOWN_TIMEOUT_SECS: &str =
         "DYN_RUNTIME_GRACEFUL_SHUTDOWN_TIMEOUT_SECS";
 
-    /// Maximum duration for local worker inhibition after a request failure. Zero disables it.
+    /// Opt-in on both the vLLM sidecars and the router. Require an addressed
+    /// engine health check before restoring an inhibited generate worker.
+    pub const DYN_RUNTIME_ENGINE_HEALTH: &str = "DYN_RUNTIME_ENGINE_HEALTH";
+
+    /// Local inhibition interval. With engine health enabled this is the recovery
+    /// probe interval. Zero disables local inhibition in either mode.
     pub const DYN_RUNTIME_INHIBITED_DURATION_SECS: &str = "DYN_RUNTIME_INHIBITED_DURATION_SECS";
 
     /// Enable Tokio task poll-time histogram (calls enable_metrics_poll_time_histogram on builder).
@@ -1084,6 +1089,7 @@ mod tests {
             runtime::DYN_RUNTIME_MAX_BLOCKING_THREADS,
             runtime::DYN_RUNTIME_GRACEFUL_SHUTDOWN_TIMEOUT_SECS,
             runtime::DYN_RUNTIME_INHIBITED_DURATION_SECS,
+            runtime::DYN_RUNTIME_ENGINE_HEALTH,
             runtime::system::DYN_SYSTEM_ENABLED,
             runtime::system::DYN_SYSTEM_HOST,
             runtime::system::DYN_SYSTEM_PORT,

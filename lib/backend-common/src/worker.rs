@@ -353,6 +353,13 @@ impl EngineKind {
         }
     }
 
+    async fn wait_for_failure(&self) -> DynamoError {
+        match self {
+            EngineKind::Llm(e) => e.wait_for_failure().await,
+            EngineKind::Raw(_) => std::future::pending().await,
+        }
+    }
+
     async fn health_check_payload(&self) -> Result<Option<serde_json::Value>, DynamoError> {
         match self {
             EngineKind::Llm(e) => e.health_check_payload().await,
@@ -1299,6 +1306,13 @@ impl Worker {
             _ = shutdown.cancelled() => {
                 tracing::info!("Received shutdown signal; running graceful orchestration");
                 Ok(())
+            }
+            error = self.engine.wait_for_failure() => {
+                tracing::error!(%error, "Engine failed, withdrawing worker from discovery");
+                // Arm the normal bounded shutdown path, including readiness
+                // withdrawal, before waiting on any lifecycle locks or drain.
+                shutdown.cancel();
+                Err(error)
             }
         };
 

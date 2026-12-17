@@ -507,12 +507,21 @@ async fn health_handler(state: Arc<SystemStatusState>) -> impl IntoResponse {
     (status_code, response.to_string())
 }
 
-/// Sidecar readiness is independent of engine health and model registration.
+/// Legacy sidecars expose dependency readiness during bootstrap. Guarded
+/// sidecars must also have a serving generate endpoint.
 async fn runtime_health_handler(state: Arc<SystemStatusState>) -> impl IntoResponse {
-    let ready = matches!(
-        tokio::time::timeout(Duration::from_secs(1), state.drt().check_dependencies()).await,
-        Ok(Ok(()))
-    );
+    let serving = !crate::component::recovery::enabled() || {
+        let (healthy, endpoints) = state.drt().system_health().lock().get_health_status();
+        healthy
+            && endpoints
+                .get(crate::component::recovery::GENERATE)
+                .is_some_and(|s| s == "ready")
+    };
+    let ready = serving
+        && matches!(
+            tokio::time::timeout(Duration::from_secs(1), state.drt().check_dependencies()).await,
+            Ok(Ok(()))
+        );
     let (code, status) = if ready {
         (StatusCode::OK, "ready")
     } else {

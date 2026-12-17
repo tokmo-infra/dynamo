@@ -49,6 +49,7 @@ struct FakeVllm {
     server_info_override: Arc<Mutex<Option<pb::ServerInfo>>>,
     kv_ranks_override: Arc<Mutex<Option<Vec<u32>>>>,
     reject: Arc<AtomicBool>,
+    unavailable: Arc<AtomicBool>,
     hang: Arc<AtomicBool>,
     hang_before_headers: Arc<AtomicBool>,
     headers_pending: Arc<AtomicBool>,
@@ -144,6 +145,9 @@ impl pb::inference_server::Inference for FakeVllm {
         }
         if self.reject.load(Ordering::SeqCst) {
             return Err(Status::invalid_argument("rejected by fake vLLM"));
+        }
+        if self.unavailable.load(Ordering::SeqCst) {
+            return Err(Status::unavailable("injected engine outage"));
         }
         if !request.lora_name.is_empty() {
             if self.lora_disabled.load(Ordering::SeqCst) {
@@ -595,6 +599,7 @@ impl pb::control_server::Control for FakeVllm {
 }
 
 struct FakeServer {
+    health: tonic_health::server::HealthReporter,
     endpoint: String,
     service: FakeVllm,
     shutdown: Option<oneshot::Sender<()>>,
@@ -630,6 +635,7 @@ impl FakeServer {
                 .expect("serve fake vLLM");
         });
         Self {
+            health,
             endpoint: format!("http://{address}"),
             service,
             shutdown: Some(shutdown),
@@ -778,6 +784,174 @@ async fn collect_result(
         .collect::<Vec<_>>()
         .await;
     items.into_iter().collect()
+}
+
+#[tokio::test]
+async fn guarded_worker_recovery_and_engine_loss() {
+    use dynamo_backend_common::{Worker, WorkerConfig};
+    use dynamo_runtime::pipeline::{PushRouter, RouterMode, SingleIn};
+    use dynamo_runtime::protocols::annotated::Annotated;
+    use dynamo_runtime::system_status_server::SystemProbePolicy;
+    use tokio::time::{Duration, sleep, timeout};
+    use tokio_util::sync::CancellationToken;
+
+    // Runtime settings are process-wide. Never mutate another test's environment.
+    if std::env::var_os("DYNAMO_VLLM_GUARD_TEST_CHILD").is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::guarded_worker_recovery_and_engine_loss",
+                "--nocapture",
+            ])
+            .env("DYNAMO_VLLM_GUARD_TEST_CHILD", "1")
+            .env("DYN_RUNTIME_ENGINE_HEALTH", "1")
+            .env("DYN_RUNTIME_INHIBITED_DURATION_SECS", "1")
+            .env("DYN_SYSTEM_HOST", "127.0.0.1")
+            .env("DYN_SYSTEM_PORT", "0")
+            .env("DYN_TCP_RPC_HOST", "127.0.0.1")
+            .env("DYN_TCP_RESPONSE_STREAM_HOST", "127.0.0.1")
+            .env("DYN_GRACEFUL_SHUTDOWN_GRACE_PERIOD_SECS", "0")
+            .env("DYN_PREFILL_DRAIN_TIMEOUT_S", "0")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed; 0 failed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let fake = FakeServer::start(FakeVllm::default()).await;
+    let engine = engine(&fake.endpoint, DisaggregationMode::Prefill, 1, model_info());
+    let rt = Runtime::from_current().unwrap();
+    let drt = DistributedRuntime::new_with_probe_policy(
+        rt.clone(),
+        DistributedConfig::process_local(),
+        SystemProbePolicy::RuntimeOnly,
+    )
+    .await
+    .unwrap();
+    let url = format!(
+        "http://{}/health",
+        drt.system_status_server_info().unwrap().socket_addr
+    );
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap();
+    let status = || async { http.get(&url).send().await.unwrap().status().as_u16() };
+    assert_eq!(status().await, 503);
+    let config = WorkerConfig {
+        namespace: "test_engine_guard".into(),
+        component: "prefill".into(),
+        disaggregation_mode: DisaggregationMode::Prefill,
+        enable_local_indexer: false,
+        enable_kv_routing: false,
+        ..Default::default()
+    };
+    let endpoint = drt
+        .namespace(&config.namespace)
+        .unwrap()
+        .component(&config.component)
+        .unwrap()
+        .endpoint("generate");
+    let id = drt.connection_id();
+    let worker = Worker::new(Arc::new(engine), config);
+    let serving = worker.run_with_drt(drt.clone(), CancellationToken::new());
+    tokio::pin!(serving);
+    let client = endpoint.client().await.unwrap();
+    let exercise = async {
+        client.wait_for_routable_instances().await.unwrap();
+        assert_eq!(client.instance_ids_avail(), vec![id]);
+        assert_eq!(status().await, 200);
+        let router = PushRouter::<
+            PreprocessedRequest,
+            Annotated<dynamo_backend_common::LLMEngineOutput>,
+        >::from_client(client.clone(), RouterMode::KV)
+        .await
+        .unwrap();
+        let dispatch = || router.direct(SingleIn::new(minimal_request()), id);
+        fake.service.reject.store(true, Ordering::SeqCst);
+        assert!(dispatch().await.is_err());
+        assert_eq!(
+            client.instance_ids_avail(),
+            vec![id],
+            "invalid input must not eject a worker"
+        );
+        fake.service.reject.store(false, Ordering::SeqCst);
+        fake.service.unavailable.store(true, Ordering::SeqCst);
+        fake.health
+            .set_service_status(INFERENCE_SERVICE, HealthServingStatus::NotServing)
+            .await;
+        assert!(dispatch().await.is_err());
+        assert!(client.instance_ids_avail().is_empty());
+        sleep(Duration::from_millis(1350)).await;
+        assert!(client.instance_ids_avail().is_empty());
+        assert!(client.is_instance_discovered(id));
+        // A stale affinity decision must fail locally without contacting vLLM.
+        assert!(dispatch().await.is_err());
+        fake.service.unavailable.store(false, Ordering::SeqCst);
+        fake.health
+            .set_service_status(INFERENCE_SERVICE, HealthServingStatus::Serving)
+            .await;
+        client.wait_for_routable_instances().await.unwrap();
+        assert_eq!(client.instance_ids_avail(), vec![id]);
+        assert_eq!(
+            fake.service.requests.lock().await.len(),
+            2,
+            "probes should not generate tokens"
+        );
+        let mut response = dispatch().await.expect("worker serves after recovery");
+        assert!(response.next().await.unwrap().is_ok());
+        drop(response);
+        // No user traffic: the sidecar still has to withdraw this worker.
+        drop(fake);
+    };
+    tokio::select! {
+        result = &mut serving => panic!("worker exited before engine failure: {result:?}"),
+        result = timeout(Duration::from_secs(10), exercise) => result.expect("probe recovery timed out"),
+    }
+    let failure = timeout(Duration::from_secs(8), serving)
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        failure.to_string().contains("consecutive probes"),
+        "{failure}"
+    );
+    assert_eq!(status().await, 503);
+    for name in ["generate", "generate_health"] {
+        let remaining = drt
+            .discovery()
+            .list(DiscoveryQuery::Endpoint {
+                namespace: "test_engine_guard".into(),
+                component: "prefill".into(),
+                endpoint: name.into(),
+            })
+            .await
+            .unwrap();
+        assert!(remaining.is_empty(), "{name} still registered");
+    }
+    rt.shutdown();
+}
+
+#[tokio::test]
+async fn guarded_engine_rejects_reused_port_with_new_instance() {
+    let fake = FakeServer::start(FakeVllm::default()).await;
+    let engine =
+        engine(&fake.endpoint, DisaggregationMode::Decode, 1, model_info()).with_engine_guard();
+    engine.start(0).await.unwrap();
+    let mut replacement = server_info();
+    replacement.instance_id = "replacement".into();
+    *fake.service.server_info_override.lock().await = Some(replacement);
+    let error = tokio::time::timeout(std::time::Duration::from_secs(5), engine.wait_for_failure())
+        .await
+        .unwrap();
+    assert!(error.to_string().contains("instance changed"), "{error}");
+    engine.cleanup().await.unwrap();
 }
 
 #[tokio::test]

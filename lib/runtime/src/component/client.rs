@@ -13,7 +13,7 @@ use futures::StreamExt;
 use tokio::time::Instant;
 use tokio_util::sync::{CancellationToken, DropGuard};
 
-use crate::component::{Endpoint, Instance};
+use crate::component::{Endpoint, Instance, recovery};
 use crate::config::environment_names::runtime as env_runtime;
 use crate::discovery::{Discovery, DiscoveryEvent, DiscoveryInstance, DiscoveryInstanceId};
 use crate::routing_policy::{RoutingOccupancyState, get_or_create_routing_occupancy_state};
@@ -218,7 +218,11 @@ impl RoutingInstances {
         Some(self.overloaded_ids.clone())
     }
 
-    fn reconcile_discovered(&self, discovered_ids: Vec<u64>) -> Self {
+    fn reconcile_discovered(
+        &self,
+        discovered_ids: Vec<u64>,
+        blocked: &HashMap<u64, Arc<()>>,
+    ) -> Self {
         let old_discovered_ids = self.discovered_ids.iter().copied().collect::<HashSet<_>>();
         let new_discovered_ids = discovered_ids.iter().copied().collect::<HashSet<_>>();
         let mut monitor_overloaded_ids = self.monitor_overloaded_ids.clone();
@@ -229,9 +233,14 @@ impl RoutingInstances {
             .retain(|id, _| !old_discovered_ids.contains(id) || new_discovered_ids.contains(id));
 
         let availability_initialized = self.availability_initialized || !discovered_ids.is_empty();
+        let routable = discovered_ids
+            .iter()
+            .copied()
+            .filter(|id| !blocked.contains_key(id))
+            .collect();
         Self::from_parts(
-            discovered_ids.clone(),
             discovered_ids,
+            routable,
             monitor_overloaded_ids,
             request_overload_deadlines,
             availability_initialized,
@@ -340,19 +349,26 @@ impl RoutingInstances {
 #[derive(Debug)]
 struct RoutingInstancesState {
     snapshot: ArcSwap<RoutingInstances>,
-    update_lock: StdMutex<()>,
+    // The same lock protects the snapshot and the identity of each outage.
+    // A late probe must never undo a newer failure or a discovery removal.
+    update_lock: StdMutex<HashMap<u64, Arc<()>>>,
+    verify_recovery: bool,
     instance_avail_tx: tokio::sync::watch::Sender<Vec<u64>>,
 }
 
 impl RoutingInstancesState {
-    fn new(discovered_ids: Vec<u64>) -> (Self, tokio::sync::watch::Receiver<Vec<u64>>) {
+    fn new(
+        discovered_ids: Vec<u64>,
+        verify_recovery: bool,
+    ) -> (Self, tokio::sync::watch::Receiver<Vec<u64>>) {
         let snapshot = RoutingInstances::new(discovered_ids);
         let (instance_avail_tx, instance_avail_rx) =
             tokio::sync::watch::channel(snapshot.routable_ids().to_vec());
         (
             Self {
                 snapshot: ArcSwap::from_pointee(snapshot),
-                update_lock: StdMutex::new(()),
+                update_lock: StdMutex::new(HashMap::new()),
+                verify_recovery,
                 instance_avail_tx,
             },
             instance_avail_rx,
@@ -424,7 +440,17 @@ impl RoutingInstancesState {
     }
 
     fn report_instance_down(&self, instance_id: u64) {
-        self.update(|current| current.report_instance_down(instance_id), true);
+        let mut blocked = self.update_lock.lock().unwrap();
+        let current = self.snapshot.load();
+        if self.verify_recovery
+            && current.discovered_ids.binary_search(&instance_id).is_ok()
+            && blocked.insert(instance_id, Arc::new(())).is_none()
+        {
+            tracing::warn!(instance_id, "Worker inhibited pending an engine probe");
+        }
+        let next = Arc::new(current.report_instance_down(instance_id));
+        self.snapshot.store(next.clone());
+        self.publish_routable_ids(&next);
     }
 
     fn set_overloaded_instances(&self, overloaded_instance_ids: &[u64]) -> bool {
@@ -474,10 +500,47 @@ impl RoutingInstancesState {
     }
 
     fn reconcile_discovered(&self, discovered_ids: Vec<u64>) -> Arc<RoutingInstances> {
-        self.update(
-            move |current| current.reconcile_discovered(discovered_ids),
-            true,
-        )
+        let mut blocked = self.update_lock.lock().unwrap();
+        blocked.retain(|id, _| discovered_ids.contains(id));
+        self.publish_membership(discovered_ids, &blocked)
+    }
+
+    // Caller holds update_lock.
+    fn publish_membership(
+        &self,
+        ids: Vec<u64>,
+        blocked: &HashMap<u64, Arc<()>>,
+    ) -> Arc<RoutingInstances> {
+        let next = Arc::new(self.snapshot.load().reconcile_discovered(ids, blocked));
+        self.snapshot.store(next.clone());
+        self.publish_routable_ids(&next);
+        next
+    }
+
+    fn accept_probe(&self, id: u64, ticket: &Arc<()>) {
+        let mut blocked = self.update_lock.lock().unwrap();
+        if blocked.get(&id).is_some_and(|t| Arc::ptr_eq(t, ticket)) {
+            blocked.remove(&id);
+            let ids = self.snapshot.load().discovered_ids.clone();
+            self.publish_membership(ids, &blocked);
+            tracing::info!(instance_id = id, "Worker passed engine recovery probe");
+        }
+    }
+
+    async fn probe_inhibited(&self, endpoint: &Endpoint, interval: Duration) {
+        if !self.verify_recovery || interval.is_zero() {
+            return std::future::pending().await;
+        }
+        loop {
+            tokio::time::sleep(interval).await;
+            let pending = self.update_lock.lock().unwrap().clone();
+            if !pending.is_empty() {
+                recovery::check_workers(endpoint, &pending, |id, ticket| {
+                    self.accept_probe(id, ticket)
+                })
+                .await;
+            }
+        }
     }
 
     #[cfg(any(test, feature = "testing"))]
@@ -499,7 +562,7 @@ pub struct Client {
     // Client clones and standalone watchers jointly own the reconciliation task.
     instance_avail_owner: Arc<tokio::sync::watch::Receiver<Vec<u64>>>,
     /// Interval for periodic reconciliation of instance_avail with instance_source.
-    /// This ensures instances removed via `report_instance_down` are eventually restored.
+    /// Guarded workers use this as their probe interval.
     /// A zero value disables local worker inhibition.
     reconcile_interval: Duration,
 }
@@ -524,7 +587,7 @@ impl Client {
 
     /// Create a client with a custom reconcile interval.
     /// The reconcile interval controls how often `instance_avail` is reset to match
-    /// `instance_source`, restoring any instances removed via `report_instance_down`.
+    /// `instance_source` or, for guarded workers, how often to probe before restoration.
     pub(crate) async fn with_reconcile_interval(
         endpoint: Endpoint,
         reconcile_interval: Duration,
@@ -568,7 +631,10 @@ impl Client {
             .iter()
             .map(|instance| instance.id())
             .collect();
-        let (routing_instances, instance_avail_owner) = RoutingInstancesState::new(initial_ids);
+        let (routing_instances, instance_avail_owner) = RoutingInstancesState::new(
+            initial_ids,
+            endpoint.name() == recovery::GENERATE && recovery::enabled(),
+        );
         let client = Client {
             endpoint: endpoint.clone(),
             endpoint_discovery_source,
@@ -614,6 +680,16 @@ impl Client {
             .discovered_ids()
             .binary_search(&instance_id)
             .is_ok()
+    }
+
+    /// Direct and affinity-pinned dispatches can bypass the chooser. In guarded
+    /// mode they must respect the same quarantine as a new selection.
+    pub(crate) fn awaiting_engine_probe(&self, id: u64) -> bool {
+        if !self.routing_instances.verify_recovery {
+            return false;
+        }
+        let view = self.routing_instances.snapshot.load();
+        !view.routable_id_set.contains(&id) && view.discovered_ids.binary_search(&id).is_ok()
     }
 
     pub fn instance_ids_avail(&self) -> Vec<u64> {
@@ -701,7 +777,8 @@ impl Client {
             }
         });
 
-        let (routing_instances, instance_avail_owner) = RoutingInstancesState::new(initial_ids);
+        let (routing_instances, instance_avail_owner) =
+            RoutingInstancesState::new(initial_ids, self.routing_instances.verify_recovery);
         let client = Self {
             endpoint: self.endpoint.clone(),
             endpoint_discovery_source: self.endpoint_discovery_source.clone(),
@@ -860,10 +937,9 @@ impl Client {
 
     /// Monitor the key-value instance source and update instance_avail.
     ///
-    /// This function also performs periodic reconciliation: if `instance_source` hasn't
-    /// changed for `reconcile_interval`, we reset `instance_avail` to match
-    /// `instance_source`. This ensures instances removed via `report_instance_down`
-    /// are eventually restored even if the discovery source doesn't emit updates.
+    /// Legacy endpoints periodically reset availability to the discovery set.
+    /// Guarded endpoints keep failures across snapshots until a targeted probe
+    /// passes or the instance disappears. Probe I/O never blocks discovery.
     ///
     /// The spawned task runs until `cancel_token` cancels. A caller that wants
     /// this task to outlive nothing shorter than the process should pass
@@ -881,6 +957,8 @@ impl Client {
         let endpoint_id = self.endpoint.id();
         tokio::task::spawn(async move {
             let mut rx = instance_source.as_ref().clone();
+            let probes = routing_instances.probe_inhibited(&endpoint, reconcile_interval);
+            tokio::pin!(probes);
             while !cancel_token.is_cancelled() {
                 let instance_ids: Vec<u64> = rx
                     .borrow_and_update()
@@ -904,6 +982,7 @@ impl Client {
                 tokio::select! {
                     _ = cancel_token.cancelled() => break,
                     _ = routing_instances.instance_avail_tx.closed() => break,
+                    _ = &mut probes => break,
                     result = rx.changed() => {
                         if let Err(err) = result {
                             tracing::error!(
@@ -912,7 +991,7 @@ impl Client {
                             cancel_token.cancel();
                         }
                     }
-                    _ = tokio::time::sleep(reconcile_interval), if !reconcile_interval.is_zero() => {
+                    _ = tokio::time::sleep(reconcile_interval), if !routing_instances.verify_recovery && !reconcile_interval.is_zero() => {
                         tracing::trace!(
                             "monitor_instance_source: periodic reconciliation for endpoint={endpoint_id}",
                         );
@@ -1248,7 +1327,7 @@ mod tests {
         let (source_tx, source_rx) = tokio::sync::watch::channel(vec![instance.clone()]);
         let source =
             EndpointDiscoverySource::new(source_rx.clone(), CancellationToken::new().drop_guard());
-        let (routing, available) = RoutingInstancesState::new(vec![]);
+        let (routing, available) = RoutingInstancesState::new(vec![], false);
         let client = Client {
             endpoint,
             endpoint_discovery_source: Arc::new(source),
@@ -1489,6 +1568,38 @@ mod tests {
         .expect("discovery event receiver retained its source after being dropped");
 
         rt.shutdown();
+    }
+
+    #[test]
+    fn guarded_recovery_rejects_late_success_and_respects_admission() {
+        let (state, mut watch) = RoutingInstancesState::new(vec![1, 2], true);
+        state.report_instance_down(1);
+        let first = state.update_lock.lock().unwrap()[&1].clone();
+        for _ in 0..10 {
+            state.reconcile_discovered(vec![1, 2, 3]);
+            assert_eq!(*watch.borrow_and_update(), vec![2, 3]);
+        }
+        state.accept_probe(2, &first);
+        assert_eq!(state.routable_ids(), vec![2, 3]);
+        state.report_instance_down(1);
+        let second = state.update_lock.lock().unwrap()[&1].clone();
+        state.accept_probe(1, &first);
+        assert_eq!(state.routable_ids(), vec![2, 3]);
+        state.set_overloaded_instances(&[1]);
+        state.accept_probe(1, &second);
+        assert_eq!(state.routable_ids(), vec![1, 2, 3]);
+        assert_eq!(state.free_ids(), vec![2, 3]);
+
+        state.report_instance_down(1);
+        let before_removal = state.update_lock.lock().unwrap()[&1].clone();
+        state.reconcile_discovered(vec![]);
+        state.accept_probe(1, &before_removal);
+        assert!(state.available_ids().unwrap().is_empty());
+        state.reconcile_discovered(vec![1]);
+        assert_eq!(state.routable_ids(), vec![1]);
+        state.report_instance_down(1);
+        state.accept_probe(1, &before_removal);
+        assert!(state.routable_ids().is_empty());
     }
 
     /// Test that instances removed via report_instance_down are restored after

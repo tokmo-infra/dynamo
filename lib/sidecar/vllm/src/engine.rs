@@ -27,6 +27,7 @@ use crate::convert::{
     ResponseState, build_generate_request, consume_reasoning_parser_args, data_parallel_rank,
     normalize_response_options, request_has_multimodal_input, require_proto_0_6_controls,
 };
+use crate::health::EngineHealth;
 use crate::lora::{self, build_downloader, parse_load_lora, parse_lora_name, resolve_source_path};
 use crate::model::DiscoveredModel;
 use crate::proto as pb;
@@ -37,6 +38,8 @@ pub struct VllmSidecarEngine {
     mode: DisaggregationMode,
     transport: GrpcTransportConfig,
     client: OnceCell<VllmClient>,
+    health: OnceCell<EngineHealth>,
+    guard_engine: bool,
     runtime_endpoint: OnceCell<Endpoint>,
     lora_downloader: OnceCell<LoRADownloader>,
     is_lora_enabled: bool,
@@ -70,6 +73,8 @@ impl VllmSidecarEngine {
             mode,
             transport,
             client: OnceCell::new(),
+            health: OnceCell::new(),
+            guard_engine: dynamo_runtime::component::recovery::enabled(),
             runtime_endpoint: OnceCell::new(),
             lora_downloader: OnceCell::new(),
             lifecycle: lora::LoraLifecycle::default(),
@@ -297,6 +302,12 @@ impl VllmSidecarEngine {
 
     fn is_lora_enabled(&self) -> bool {
         self.is_lora_enabled
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_engine_guard(mut self) -> Self {
+        self.guard_engine = true;
+        self
     }
 
     #[cfg(test)]
@@ -809,6 +820,14 @@ impl LLMEngine for VllmSidecarEngine {
             )
             .await?;
         let (model, server) = client.discover(startup_deadline).await?;
+        if self.guard_engine {
+            self.health
+                .set(EngineHealth::new(
+                    client.health_channel(),
+                    server.instance_id.clone(),
+                ))
+                .map_err(|_| client::engine_shutdown("vLLM health monitor already initialized"))?;
+        }
         let observed = DiscoveredModel::from_proto(model, server)?;
         self.model.ensure_startup_compatible(&observed)?;
         let mut engine_config = observed.engine_config(!self.mode.is_encode())?;
@@ -1209,10 +1228,24 @@ impl LLMEngine for VllmSidecarEngine {
     async fn on_endpoint_ready(&self, endpoint: Endpoint) -> Result<(), DynamoError> {
         self.runtime_endpoint.set(endpoint).map_err(|_| {
             client::engine_shutdown("vLLM sidecar runtime endpoint was already initialized")
-        })
+        })?;
+        if let Some(health) = self.health.get() {
+            health.register(self.ready_endpoint()?).await?;
+        }
+        Ok(())
+    }
+
+    async fn wait_for_failure(&self) -> DynamoError {
+        match self.health.get() {
+            Some(health) => health.monitor().await,
+            None => std::future::pending().await,
+        }
     }
 
     async fn cleanup(&self) -> Result<(), DynamoError> {
+        if let Some(health) = self.health.get() {
+            health.shutdown().await;
+        }
         self.unpublish_all_loras().await;
         self.cancel.cancel();
         Ok(())

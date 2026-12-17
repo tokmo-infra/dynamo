@@ -333,6 +333,33 @@ corresponding `DYN_SIDECAR_GRPC_*` environment variables.
 
 Each request owns its response stream but borrows a channel from the shared pool. Aggregate and prefill cancellation drops only that request's stream. Decode cancellation first submits the decode request and retains its stream until the first output token or a response containing `finish_info`, so a NIXL receiver can complete and release the transferred KV; it then drops the stream. If the stream ends early, returns a gRPC error, or produces an invalid response after cancellation, the sidecar logs the failure and reports the request as cancelled. vLLM automatically aborts the corresponding engine request while the pooled HTTP/2 connection remains available to other requests. The sidecar does not call the Control `Abort` RPC.
 
+## Engine failure detection and recovery
+
+For a pool using the standard `generate` endpoint, set
+`DYN_RUNTIME_ENGINE_HEALTH=1` on **all** vLLM sidecars first. Verify each
+worker has a matching `generate_health` endpoint in discovery, then enable
+the same setting on the router. Keep the option off on routers serving
+mixed pools with older workers. Roll back the router setting first.
+The default is off to support existing deployments.
+
+The sidecar checks the vLLM Control and Inference gRPC health services
+every second with a one-second total budget. If the server supplied an
+instance ID, it must still match. Three consecutive failures cause the
+worker to withdraw from discovery, drain, and exit with an error. Run it
+under a supervisor or restart it after repairing the engine. The new
+sidecar goes through normal metadata discovery and startup checks before
+registration. The guarded `/health` endpoint also requires the serving
+endpoint to be ready. Keep using `/live` for liveness during bootstrap.
+
+On a transport failure the guarded router inhibits that worker locally.
+A discovery refresh cannot by itself restore it. The router sends an
+addressed probe to the same worker through the existing request plane.
+The sidecar checks the engine again without generating tokens. Only a
+successful reply for the current failure restores routing. A missing
+probe endpoint, timeout, or negative reply leaves the worker inhibited.
+`DYN_RUNTIME_INHIBITED_DURATION_SECS` controls the interval between probe
+rounds (default 5 seconds). A value of 0 disables router inhibition.
+
 ## Test without vLLM or a GPU
 
 Use the CPU-only `dynamo-vllm-mocker-server` to exercise the same Inference, Control, and health contracts:
@@ -370,7 +397,7 @@ Declaring `spec.components[*].podTemplate.spec.initContainers[name=runtime]` act
 keep `restartPolicy: Always`.
 
 The operator injects probes into `spec.components[*].podTemplate.spec.initContainers[name=runtime]`:
-`/live` for startup and liveness, and `/health` for runtime readiness, independent of engine loading.
+`/live` for startup and liveness, and `/health` for runtime readiness. By default, readiness is independent of engine loading.
 Kubernetes-native gRPC probes on port `50051` gate pod readiness and restart
 unhealthy engine containers, with a 30-minute startup budget; increase this for
 larger models. The engine listens on `0.0.0.0` for kubelet probes, while the

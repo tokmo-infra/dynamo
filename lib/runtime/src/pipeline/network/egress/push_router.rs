@@ -1873,6 +1873,9 @@ where
         use crate::component::TransportType;
 
         let lookup = |id: u64| {
+            if self.fault_detection_enabled && self.client.awaiting_engine_probe(id) {
+                return None;
+            }
             self.client.instance_by_id(id).map(|instance| {
                 let (addr, kind) = match &instance.transport {
                     TransportType::Tcp(tcp_endpoint) => {
@@ -2524,7 +2527,8 @@ mod tests {
         }
 
         // Never trust a diagnostic string in place of a typed worker response.
-        let untyped = StreamPrologueError::from_message("Generate Error: InvalidRequest: n must be 1");
+        let untyped =
+            StreamPrologueError::from_message("Generate Error: InvalidRequest: n must be 1");
         assert!(is_inhibited(&pre_stream_failure_error(untyped)));
     }
 
