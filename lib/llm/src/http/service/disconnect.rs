@@ -389,7 +389,7 @@ fn openai_semantic_stream_error(error: &DynamoError) -> (ErrorType, String) {
             "Request cancelled",
         ),
     };
-    let message = error.public_message().unwrap_or(message);
+    let message = super::error::client_message(error, message);
     let error_type = if status == crate::http::service::error::overload_status_code() {
         "service_unavailable"
     } else {

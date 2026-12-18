@@ -1583,7 +1583,7 @@ fn anthropic_stream_error_body(error: &dynamo_runtime::error::DynamoError) -> An
     };
     AnthropicErrorBody {
         error_type: anthropic_error_type_for_class(error.class()).to_string(),
-        message: error.public_message().unwrap_or(message).to_string(),
+        message: super::error::client_message(error, message),
     }
 }
 
@@ -1617,7 +1617,7 @@ fn anthropic_semantic_error(error: &dynamo_runtime::error::DynamoError) -> Optio
     Some(anthropic_error_unrecorded(
         status,
         anthropic_error_type_for_class(error.class()),
-        error.public_message().unwrap_or(public_message),
+        &super::error::client_message(error, public_message),
     ))
 }
 

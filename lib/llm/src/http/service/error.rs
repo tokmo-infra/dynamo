@@ -98,6 +98,34 @@ pub(crate) fn http_action_for_error(error: &DynamoError) -> ClientErrorAction {
     http_action_for_class(error.class())
 }
 
+// Some workers report prompt overflow only in the private diagnostic. Recover
+// the two counts from known templates, never the surrounding diagnostic text.
+pub(super) fn prompt_overflow(error: &DynamoError) -> Option<(u32, u32)> {
+    if error.class() != DynamoErrorType::InvalidRequest || error.public_details().is_some() {
+        return None;
+    }
+    let (_, tail) = error.message().split_once("This model's maximum context length is ")?;
+    let (limit, tail) = tail.split_once(" tokens. However, your ")?;
+    let (actual, _) = if let Some(rest) = tail.strip_prefix("prompt contains ") {
+        rest.split_once(" input tokens, which exceeds this limit")?
+    } else {
+        tail.strip_prefix("messages resulted in ")?.split_once(" tokens.")?
+    };
+    let limit = limit.parse::<u32>().ok()?;
+    let actual = actual.parse::<u32>().ok()?;
+    (limit > 0 && actual > limit).then_some((limit, actual))
+}
+
+/// Chat, Messages and streamed errors share the same public validation text.
+pub(super) fn client_message(error: &DynamoError, fallback: &str) -> String {
+    if let Some((limit, actual)) = prompt_overflow(error) {
+        return format!(
+            "This model's maximum context length is {limit} tokens. However, your prompt contains {actual} input tokens, which exceeds this limit. Shorten the input and leave room for the output."
+        );
+    }
+    error.public_message().unwrap_or(fallback).to_string()
+}
+
 /// Return the first classified DynamoError using its fail-closed semantic accessors.
 pub(crate) fn find_canonical_error_in_chain<'a>(
     err: &'a (dyn std::error::Error + 'static),

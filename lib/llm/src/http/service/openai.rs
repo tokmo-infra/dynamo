@@ -800,7 +800,7 @@ impl ErrorMessage {
         Some((
             status,
             Json(ErrorMessage {
-                message: error.public_message().unwrap_or(public_message).to_string(),
+                message: super::error::client_message(error, public_message),
                 error_type: semantic_error_type(error.class(), status),
                 code: status.as_u16(),
                 details: error
@@ -812,6 +812,13 @@ impl ErrorMessage {
                         )
                     })
                     .and_then(|details| serde_json::to_value(details).ok())
+                    .or_else(|| {
+                        let (limit, actual) = super::error::prompt_overflow(error)?;
+                        Some(serde_json::json!({
+                            "type": "context_length", "limit": limit,
+                            "actual": actual, "input_tokens": actual
+                        }))
+                    })
                     .map(Box::new),
                 metric_error_type: Some(metric_error_type_for_class(error.class())),
             }),
@@ -7699,6 +7706,25 @@ mod tests {
         assert!(response.1.details.is_none());
         let body = serde_json::to_string(&response.1.0).expect("error response serializes");
         assert!(body.contains(DIAGNOSTIC));
+    }
+
+    #[test]
+    fn prompt_overflow_survives_worker_rejection_without_private_text() {
+        use dynamo_runtime::error::{BackendError, ErrorType};
+        let err = DynamoError::builder()
+            .error_type(ErrorType::Backend(BackendError::InvalidArgument))
+            .message("GenerateStream: This model's maximum context length is 1048576 tokens. However, your prompt contains 1178831 input tokens, which exceeds this limit even without any output tokens. PRIVATE_SENTINEL")
+            .build();
+        let wire = serde_json::to_vec(&err).unwrap();
+        let err = serde_json::from_slice::<DynamoError>(&wire).unwrap();
+        let (status, response) = ErrorMessage::from_anyhow(err.into(), BACKUP_ERROR_MESSAGE);
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let body = serde_json::to_value(response.0).unwrap();
+        assert!(body["message"].as_str().unwrap().contains("1178831 input tokens"));
+        assert_eq!(body["details"], serde_json::json!({
+            "type":"context_length", "limit":1048576, "actual":1178831, "input_tokens":1178831
+        }));
+        assert!(!body.to_string().contains("PRIVATE_SENTINEL"));
     }
 
     #[test]
