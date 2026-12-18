@@ -1,0 +1,16 @@
+{
+  "model": "deepseek-v4.1-flash-1214",
+  "frontend_args": [
+    "--router-mode",
+    "kv",
+    "--router-session-affinity-ttl-secs",
+    "14400",
+    "--router-decode-active-request-weight",
+    "1024"
+  ],
+  "environment": {
+    "DYN_ROUTER_TEMPERATURE": "0",
+    "DYN_ROUTER_ACTIVE_REQUEST_EXPIRY_SECS": "3600"
+  },
+  "runtime_wheel_sha256": "399cb7688428d6b52d9d0232cd8aeba357e86e1dd825d6fd6d19602f060ced5b"
+}
