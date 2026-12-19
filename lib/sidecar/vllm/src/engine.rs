@@ -4,6 +4,7 @@
 use tonic_v14 as tonic;
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use async_trait::async_trait;
 use dynamo_backend_common::{
@@ -40,6 +41,8 @@ pub struct VllmSidecarEngine {
     client: OnceCell<VllmClient>,
     health: OnceCell<EngineHealth>,
     guard_engine: bool,
+    push_handoff: bool,
+    next_decode_rank: Option<AtomicU32>,
     runtime_endpoint: OnceCell<Endpoint>,
     lora_downloader: OnceCell<LoRADownloader>,
     is_lora_enabled: bool,
@@ -59,6 +62,23 @@ fn cancelled(state: &ResponseState) -> Result<LLMEngineOutput, DynamoError> {
 }
 
 impl VllmSidecarEngine {
+    // A sidecar can expose only a slice of the global DP group. Never override
+    // a selection made by the router or advance the cursor for a pinned request.
+    fn decode_rank(&self, selected: Option<u32>) -> Option<u32> {
+        selected.or_else(|| {
+            let cursor = self.next_decode_rank.as_ref()?;
+            let ranks = self.model.data_parallel_range();
+            let width = ranks.end.checked_sub(ranks.start).filter(|n| *n > 0)?;
+            Some(ranks.start + cursor.fetch_add(1, Ordering::Relaxed) % width)
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn enable_pd_test_policy(&mut self) {
+        self.push_handoff = self.mode.is_prefill();
+        self.next_decode_rank = self.mode.is_decode().then(AtomicU32::default);
+    }
+
     pub(crate) fn new(
         endpoint: GrpcEndpoint,
         model: DiscoveredModel,
@@ -74,6 +94,11 @@ impl VllmSidecarEngine {
             transport,
             client: OnceCell::new(),
             health: OnceCell::new(),
+            push_handoff: mode.is_prefill()
+                && std::env::var("DYN_VLLM_NIXL_PUSH").as_deref() == Ok("1"),
+            next_decode_rank: (mode.is_decode()
+                && std::env::var("DYN_VLLM_DP_ROUND_ROBIN").as_deref() == Ok("1"))
+            .then(AtomicU32::default),
             guard_engine: dynamo_runtime::component::recovery::enabled(),
             runtime_endpoint: OnceCell::new(),
             lora_downloader: OnceCell::new(),
@@ -906,7 +931,10 @@ impl LLMEngine for VllmSidecarEngine {
             ));
         }
         let mut state = ResponseState::new(&request, self.mode);
-        let data_parallel_rank = data_parallel_rank(&request, self.mode);
+        if self.push_handoff {
+            state.prepare_push(&mut request)?;
+        }
+        let data_parallel_rank = self.decode_rank(data_parallel_rank(&request, self.mode));
         let mut proto_request = build_generate_request(request, request_id, self.mode)?;
         if checks_controls && !self.model.reports_proto_0_6() {
             require_proto_0_6_controls(&proto_request, self.model.proto_version())?;

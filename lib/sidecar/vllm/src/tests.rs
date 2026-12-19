@@ -2908,6 +2908,83 @@ async fn unresolved_multimodal_routing_token_falls_back_without_source_metadata(
 }
 
 #[tokio::test]
+async fn push_handoff_survives_missing_echo_and_respects_pinned_ranks() {
+    let mut info = server_info();
+    let parallel = info.parallelism.as_mut().unwrap();
+    parallel.data_parallel_size = 8;
+    parallel.data_parallel_rank = 4;
+    parallel.data_parallel_size_local = 4;
+    let service = FakeVllm::default();
+    *service.server_info_override.lock().await = Some(info.clone());
+    *service.kv_ranks_override.lock().await = Some(vec![4, 5, 6, 7]);
+    let server = FakeServer::start(service).await;
+    let mut p = engine_with_server_info(
+        &server.endpoint,
+        DisaggregationMode::Prefill,
+        1,
+        model_info(),
+        info.clone(),
+    );
+    let mut d = engine_with_server_info(
+        &server.endpoint,
+        DisaggregationMode::Decode,
+        1,
+        model_info(),
+        info,
+    );
+    p.enable_pd_test_policy();
+    d.enable_pd_test_policy();
+    p.start(0).await.unwrap();
+    d.start(1).await.unwrap();
+    let mut seen = std::collections::HashSet::new();
+    for (i, expected) in [4, 7, 5, 6, 7, 4].into_iter().enumerate() {
+        let mut req = request();
+        if i == 0 {
+            req.extra_args = Some(json!({"kv_transfer_params":{"transfer_id":"existing"}}));
+        }
+        let prefill = collect(&p, req).await;
+        let params = prefill[0].disaggregated_params.clone().unwrap();
+        let id = params["transfer_id"].as_str().unwrap().to_owned();
+        if i == 0 {
+            assert_eq!(id, "existing");
+        }
+        assert!(seen.insert(id.clone()));
+        let mut req = request();
+        req.routing.get_or_insert_with(Default::default).dp_rank = (i == 1).then_some(7);
+        req.prefill_result = Some(PrefillResult {
+            disaggregated_params: params,
+            prompt_tokens_details: None,
+        });
+        assert_eq!(collect(&d, req).await[0].token_ids, [42]);
+        let requests = server.service.requests.lock().await;
+        for wire in requests.iter().rev().take(2) {
+            let value = struct_to_json_v14(
+                wire.kv
+                    .as_ref()
+                    .unwrap()
+                    .kv_transfer_params
+                    .clone()
+                    .unwrap(),
+                "vLLM",
+                "kv_transfer_params",
+            )
+            .unwrap();
+            assert_eq!(value["transfer_id"], id);
+        }
+        assert_eq!(
+            server
+                .service
+                .data_parallel_rank_metadata
+                .lock()
+                .await
+                .last()
+                .unwrap(),
+            &Some(expected.to_string())
+        );
+    }
+}
+
+#[tokio::test]
 async fn prefill_decode_handoff_is_opaque_and_repeatable() {
     let server = FakeServer::start(FakeVllm::default()).await;
     let prefill = engine(

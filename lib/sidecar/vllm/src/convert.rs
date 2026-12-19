@@ -1457,6 +1457,7 @@ fn validate_request(
 }
 
 pub(crate) struct ResponseState {
+    push_handoff_id: Option<String>,
     prompt_tokens: u32,
     has_media: bool,
     multimodal_prompt_token_ids: Option<Vec<u32>>,
@@ -1476,8 +1477,37 @@ pub(crate) struct ResponseState {
 }
 
 impl ResponseState {
+    // vLLM may omit transfer_id on the prefill terminal. Bind an ID to this
+    // request, never to the connection: multiple streams share a gRPC channel.
+    pub(crate) fn prepare_push(
+        &mut self,
+        request: &mut PreprocessedRequest,
+    ) -> Result<(), DynamoError> {
+        let extra = request
+            .extra_args
+            .get_or_insert_with(|| serde_json::json!({}));
+        let params = extra
+            .as_object_mut()
+            .ok_or_else(|| client::invalid_argument("expected extra_args object"))?
+            .entry(KV_TRANSFER_PARAMS)
+            .or_insert_with(|| serde_json::json!({}))
+            .as_object_mut()
+            .ok_or_else(|| client::invalid_argument("expected kv_transfer_params object"))?;
+        let id = params
+            .entry("transfer_id")
+            .or_insert_with(|| serde_json::Value::String(uuid::Uuid::new_v4().to_string()));
+        self.push_handoff_id = Some(
+            id.as_str()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| client::invalid_argument("expected non-empty transfer_id string"))?
+                .to_owned(),
+        );
+        Ok(())
+    }
+
     pub(crate) fn new(request: &PreprocessedRequest, mode: DisaggregationMode) -> Self {
         Self {
+            push_handoff_id: None,
             prompt_tokens: request.token_ids.len() as u32,
             has_media: request
                 .multi_modal_data
@@ -1728,6 +1758,24 @@ impl ResponseState {
             return Err(client::protocol_error(
                 "prefill terminal is missing kv_transfer_params",
             ));
+        }
+        if let Some(id) = self.push_handoff_id.take() {
+            let params = mapped
+                .disaggregated_params
+                .as_mut()
+                .and_then(serde_json::Value::as_object_mut)
+                .ok_or_else(|| {
+                    client::protocol_error("prefill kv_transfer_params is not an object")
+                })?;
+            if params
+                .get("transfer_id")
+                .is_some_and(|value| value.as_str() != Some(id.as_str()))
+            {
+                return Err(client::protocol_error(
+                    "prefill returned a conflicting transfer_id",
+                ));
+            }
+            params.insert("transfer_id".into(), id.into());
         }
         if self.mode.is_prefill() && self.has_media {
             let token_ids = self.multimodal_prompt_token_ids.take().ok_or_else(|| {
