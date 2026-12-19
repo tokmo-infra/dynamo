@@ -595,7 +595,7 @@ mod tests {
 
         let req = AnthropicCreateMessageRequest {
             model: "claude-sonnet-4-20250514".to_string(),
-            max_tokens: 1024,
+            max_tokens: 8192,
             messages: vec![AnthropicMessage {
                 role: AnthropicRole::User,
                 content: AnthropicMessageContent::Text {
