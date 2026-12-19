@@ -487,3 +487,45 @@ There is no published sidecar image yet. See
 SGLang, and TensorRT-LLM executables; each deployment sets its container
 `command` to the one it needs. Official packaging is deferred to a follow-up
 change.
+
+## Optional P/D routing and shared tokenization
+
+All settings below are opt-in, read when the relevant component is created.
+They apply to that process, not to a particular model. Leave them unset for
+existing deployments. Configure the frontend and the two sidecars separately.
+
+| Process | Setting | Effect |
+| --- | --- | --- |
+| Frontend | `DYN_PREFILL_ROUTER_MODE=kv` | Select KV routing for prefill only. `round-robin` forces rotation. Unset or `auto` follows the advertised mode, falling back to the decode mode. |
+| Prefill sidecar | `DYN_VLLM_NIXL_PUSH=1` | For a NIXL push producer, carry the transfer ID through a prefill terminal even if the engine omits it. Generate a UUID when absent. A conflicting echo is a protocol error. |
+| Decode sidecar | `DYN_VLLM_DP_ROUND_ROBIN=1` | Rotate requests without an explicit DP rank over the locally advertised rank range. An explicit choice takes precedence and does not advance the cursor. |
+| Frontend | `DYN_TOKENIZER_SHARED_DIR` and `DYN_TOKENIZER_SHARED_BYTES` | Enable an extra cache for deterministic Fastokens BPE when the normal tokenizer cache is enabled. The shared byte budget must be a positive multiple of 256 KiB. |
+| Frontend | `DYN_TOKENIZER_LOCAL_BYTES` | Private LRU budget for the extra cache, in bytes across models in a process. Default 64 MiB, zero disables this LRU. The existing prefix cache has a separate budget. |
+
+For example, use `--router-mode round-robin` on the frontend together with
+`DYN_PREFILL_ROUTER_MODE=kv` to send prefill through KV-aware selection while
+keeping decode round-robin. Ensure that prefill workers publish KV events.
+Enable push handoff only when the producer and consumer are configured for
+compatible push transfers. The flag does not change the engine connector.
+
+The segment cache requires a private, writable directory on a local filesystem
+(e.g. a dedicated tmpfs directory with mode 0700). Mount the same directory
+in each cooperating frontend running under the same UID. Container-private
+`/dev/shm` is not shared by default. Use separate directories for different
+trust domains: token IDs can contain user data. Budget tmpfs and container memory
+for the pool, the private caches and normal runtime overhead. For example:
+
+```bash
+export DYN_TOKENIZER=fastokens DYN_TOKENIZER_CACHE=1
+export DYN_TOKENIZER_SHARED_DIR=/run/dynamo/tokenizer
+export DYN_TOKENIZER_SHARED_BYTES=25769803776
+export DYN_TOKENIZER_LOCAL_BYTES=1610612736
+```
+
+The key includes the tokenizer JSON fingerprint, encoding mode, special-token
+permission and text. Ordinary encoding misses still use the existing prefix
+cache. Unsupported settings, unavailable storage and corrupt slots fall back
+to ordinary tokenization. The existing per-model cached/uncached token counters
+include the new path; they are not GPU KV metrics. Removing the new settings and
+restarting the corresponding processes restores the prior behavior. Drain active
+transfers before changing the push setting; keep backend KV and model caches intact.
