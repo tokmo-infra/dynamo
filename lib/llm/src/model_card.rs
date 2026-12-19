@@ -1598,14 +1598,27 @@ impl ModelDeploymentCard {
                         specials = specials.len(),
                         "wrapping tokenizer in L1 prefix cache",
                     );
-                    instrumented_tokenizer_cache(
+                    let cached = instrumented_tokenizer_cache(
                         raw,
                         specials,
                         shared_cache,
                         cache_extend,
                         self.name(),
                         &namespace,
-                    )?
+                    )?;
+                    #[cfg(unix)]
+                    let cached = if matches!(&cache_backend, TokenizerBackend::Fastokens)
+                        && std::env::var_os("DYN_TOKENIZER_SHARED_DIR").is_some()
+                    {
+                        crate::segment_cache::wrap(
+                            cached,
+                            p,
+                            tokenizer_cache_token_observer(self.name()),
+                        )
+                    } else {
+                        cached
+                    };
+                    cached
                 } else {
                     // The prefix cache encodes text in boundary-delimited
                     // segments. Applying the HF post-processor to every segment

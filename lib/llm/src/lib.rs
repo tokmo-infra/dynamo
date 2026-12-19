@@ -29,6 +29,8 @@ pub mod lora;
 pub mod migration;
 pub mod mocker;
 pub mod model_card;
+#[cfg(unix)]
+mod segment_cache;
 pub mod model_type;
 pub mod namespace;
 pub mod perf;
