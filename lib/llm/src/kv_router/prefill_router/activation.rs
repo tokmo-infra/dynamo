@@ -48,6 +48,15 @@ struct PrefillAdvertisement {
     kv_cache_block_size: u32,
 }
 
+fn prefill_mode(advertised: RouterMode, value: Option<&str>) -> Result<RouterMode> {
+    match value {
+        None | Some("" | "auto") => Ok(advertised),
+        Some("kv") => Ok(RouterMode::KV),
+        Some("round-robin") => Ok(RouterMode::RoundRobin),
+        _ => anyhow::bail!("DYN_PREFILL_ROUTER_MODE must be auto, kv or round-robin"),
+    }
+}
+
 /// A prefill worker that declares its own `router_config` governs this hop;
 /// one that declares nothing inherits `decode_router_mode`. That is what lets a
 /// deployment run KV-routed prefill in front of round-robin decode.
@@ -306,7 +315,10 @@ impl PrefillRouter {
                 Self::resolve_prefill_advertisement(context, endpoint).await?
             }
         };
-        let prefill_router_mode = advertisement.router_mode;
+        let prefill_router_mode = prefill_mode(
+            advertisement.router_mode,
+            std::env::var("DYN_PREFILL_ROUTER_MODE").ok().as_deref(),
+        )?;
 
         // Everything the hop uses comes from the prefill card when it says so,
         // falling back to the decode set. A block size of 0 means the card never
@@ -1037,4 +1049,17 @@ mod tests {
         }
         runtime.shutdown();
     }
+}
+
+#[test]
+fn prefill_override_is_opt_in() {
+    use RouterMode::*;
+    assert_eq!(prefill_mode(Random, None).unwrap(), Random);
+    assert_eq!(
+        prefill_mode(LeastLoaded, Some("auto")).unwrap(),
+        LeastLoaded
+    );
+    assert_eq!(prefill_mode(RoundRobin, Some("kv")).unwrap(), KV);
+    assert_eq!(prefill_mode(KV, Some("round-robin")).unwrap(), RoundRobin);
+    assert!(prefill_mode(KV, Some("typo")).is_err());
 }
